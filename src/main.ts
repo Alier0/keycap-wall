@@ -28,9 +28,10 @@ renderer.outputColorSpace = THREE.SRGBColorSpace;
 renderer.toneMapping = THREE.AgXToneMapping;
 renderer.toneMappingExposure = 1.55;
 renderer.shadowMap.enabled = true;
-renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+// PCF honors shadow.radius, allowing a wider, softer penumbra
+renderer.shadowMap.type = THREE.PCFShadowMap;
 
-const maxAniso = Math.min(renderer.capabilities.getMaxAnisotropy(), 8);
+const maxAniso = Math.min(renderer.capabilities.getMaxAnisotropy(), 16);
 
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x030304);
@@ -42,23 +43,23 @@ const camera = new THREE.OrthographicCamera(-10, 10, 10, -10, 1, 100);
 camera.up.set(0, 0, -1);
 
 // Studio 3-point lighting rig
-const keyLight = new THREE.DirectionalLight(0xfff6ea, 3.4);
+const keyLight = new THREE.DirectionalLight(0xfff8f0, 3.25);
 keyLight.castShadow = true;
 const shadowRes = isMobile ? 1024 : 2048;
 keyLight.shadow.mapSize.set(shadowRes, shadowRes);
 keyLight.shadow.bias = -0.0004;
-keyLight.shadow.normalBias = 0.025;
-keyLight.shadow.radius = 3.2;
+keyLight.shadow.normalBias = 0.035;
+keyLight.shadow.radius = isMobile ? 3.5 : 6.0;
 keyLight.shadow.camera.near = 4;
 keyLight.shadow.camera.far = 65;
 scene.add(keyLight);
 scene.add(keyLight.target);
 
-const rimLight = new THREE.DirectionalLight(0xd6e2ff, 0.32);
+const rimLight = new THREE.DirectionalLight(0xe8eeff, 0.48);
 scene.add(rimLight);
 scene.add(rimLight.target);
 
-const hemiLight = new THREE.HemisphereLight(0xd8e0ef, 0x050507, 0.08);
+const hemiLight = new THREE.HemisphereLight(0xfffaf2, 0x171719, 0.18);
 scene.add(hemiLight);
 
 // ANSI 104-key Cherry layout
@@ -201,11 +202,13 @@ if (aoEnabled) {
     distanceExponent: 1.4,
     thickness: 1.0,
     scale: 1.1,
-    samples: isMobile ? 8 : 16,
+    samples: isMobile ? 12 : 16,
     screenSpaceRadius: false,
   });
-  gtao.updatePdMaterial({ lumaPhi: 10, depthPhi: 2, normalPhi: 3, radius: 4, rings: 2, samples: 8 });
-  gtao.blendIntensity = 1.0;
+  gtao.updatePdMaterial({ lumaPhi: 10, depthPhi: 3, normalPhi: 2, radius: isMobile ? 6 : 8, rings: 3, samples: 16 });
+  gtao.pdRenderTarget.texture.minFilter = THREE.LinearFilter;
+  gtao.pdRenderTarget.texture.magFilter = THREE.LinearFilter;
+  gtao.blendIntensity = 0.85;
   composer.addPass(gtao);
   composer.addPass(new OutputPass());
 

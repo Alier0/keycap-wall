@@ -1,7 +1,7 @@
 import * as THREE from "three";
 import { KeyDef, PITCH } from "./layout";
 
-// Seamless sandy PBT grain: fine, dense micro-speckle stored as height in R,
+// Seamless, faint satin grain: smooth fine noise stored as height in R,
 // packed with a roughness variation in G. Sampled triplanar in the keycap shader
 // so tops and side walls get the same grain density.
 export function createPBTGrainTexture(maxAniso: number): THREE.DataTexture {
@@ -34,27 +34,34 @@ export function createPBTGrainTexture(maxAniso: number): THREE.DataTexture {
   };
 
   const h = new Float32Array(size * size);
-  let lo = Infinity;
-  let hi = -Infinity;
   for (let y = 0; y < size; y++) {
     for (let x = 0; x < size; x++) {
-      // Sandy speckle: crisp pixel grain + ~2-3 texel grains + soft large mottling
-      const crisp = hash(x, y, 1);
-      const grain = vnoise(x, y, 2, 2);
-      const grain2 = vnoise(x, y, 4, 3);
-      const soft = vnoise(x, y, 16, 4);
-      const v = crisp * 0.34 + grain * 0.36 + grain2 * 0.18 + soft * 0.12;
-      h[y * size + x] = v;
-      if (v < lo) lo = v;
-      if (v > hi) hi = v;
+      // Only smooth, low-contrast noise; no per-texel white noise
+      h[y * size + x] = vnoise(x, y, 2, 2) * 0.65 + vnoise(x, y, 4, 3) * 0.35;
+    }
+  }
+
+  // Separable, tileable blur softens the remaining grain
+  const tmp = new Float32Array(size * size);
+  const blurred = new Float32Array(size * size);
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const l = (x + size - 1) % size;
+      const r = (x + 1) % size;
+      tmp[y * size + x] = h[y * size + l] * 0.25 + h[y * size + x] * 0.5 + h[y * size + r] * 0.25;
+    }
+  }
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const u = (y + size - 1) % size;
+      const d = (y + 1) % size;
+      blurred[y * size + x] = tmp[u * size + x] * 0.25 + tmp[y * size + x] * 0.5 + tmp[d * size + x] * 0.25;
     }
   }
 
   const data = new Uint8Array(size * size * 4);
   for (let i = 0; i < size * size; i++) {
-    const v = (h[i] - lo) / Math.max(hi - lo, 1e-6);
-    // Slight contrast boost so speckles read clearly
-    const c = Math.min(1, Math.max(0, (v - 0.5) * 1.35 + 0.5));
+    const c = blurred[i];
     data[i * 4 + 0] = Math.round(c * 255);
     data[i * 4 + 1] = Math.round((0.5 + (c - 0.5) * 0.8) * 255);
     data[i * 4 + 2] = 0;
@@ -142,7 +149,7 @@ export function createLegendAtlas(keys: KeyDef[], maxAniso: number): THREE.Canva
 }
 
 // Custom MeshPhysicalMaterial with per-instance black/white PBT color,
-// triplanar sandy grain (normal bump + roughness + speckle albedo),
+// near-smooth satin plastic with a faint, filtered fine grain,
 // double-shot top-dish legend projection, and skirt ambient occlusion.
 export function createKeycapMaterial(
   legendAtlas: THREE.Texture,
@@ -150,12 +157,12 @@ export function createKeycapMaterial(
 ): THREE.MeshPhysicalMaterial {
   const mat = new THREE.MeshPhysicalMaterial({
     color: 0xffffff,
-    roughness: 0.56,
+    roughness: 0.39,
     metalness: 0.0,
     ior: 1.49,
-    specularIntensity: 0.85,
+    specularIntensity: 0.9,
     clearcoat: 0.0,
-    envMapIntensity: 0.55,
+    envMapIntensity: 0.70,
   });
 
   mat.onBeforeCompile = (shader) => {
@@ -197,14 +204,14 @@ float gGrainR = 0.5;
 float gGrainFade = 1.0;
 
 vec2 grainSample(vec2 uv) {
-  return texture2D(uGrain, uv).rg;
+  // Positive mip bias selects a slightly smoother mip level
+  return texture2D(uGrain, uv, 0.75).rg;
 }
 
 // Triplanar sample of the grain height (R) and roughness variation (G)
 void computeGrain() {
-  // One texture tile (512 texels) spans ~1.05 world units -> ~2.5 texels per speckle,
-  // roughly 35-45 speckles across a 1u key, like the reference.
-  const float grainScale = 1.35;
+  // Fine grain: smaller and much weaker than a sandy texture
+  const float grainScale = 2.2;
   vec3 bw = pow(abs(vLocalNorm), vec3(5.0));
   bw /= max(bw.x + bw.y + bw.z, 1e-4);
   vec2 sx = grainSample(vLocalPos.zy * grainScale + vec2(vKeyStyle.w * 7.3, vKeyStyle.w * 3.1));
@@ -213,9 +220,11 @@ void computeGrain() {
   vec2 g = sx * bw.x + sy * bw.y + sz * bw.z;
   gGrainH = g.r;
   gGrainR = g.g;
-  // Fade the bump when a speckle gets smaller than a pixel (prevents shimmer when zoomed out)
-  float fw = fwidth(gGrainH);
-  gGrainFade = 1.0 - smoothstep(0.18, 0.55, fw);
+  // Fade with screen-space footprint so grain disappears entirely when zoomed out
+  vec3 dx = dFdx(vLocalPos);
+  vec3 dy = dFdy(vLocalPos);
+  float texelsPerPixel = max(length(dx), length(dy)) * grainScale * 512.0;
+  gGrainFade = 1.0 - smoothstep(1.2, 4.0, texelsPerPixel);
 }
 
 // Bump mapping from a height field using screen-space derivatives (Mikkelsen)
@@ -256,25 +265,65 @@ if (inTop > 0.001) {
 }
 
 vec3 legendCol = mix(vec3(0.018, 0.018, 0.020), vec3(0.80, 0.79, 0.76), isDark);
-// Speckle tint: grain visible in the albedo too, stronger on charcoal keys
-float speck = (gGrainH - 0.5) * mix(0.20, 0.55, isDark) * mix(0.45, 1.0, gGrainFade);
-// Skirt AO: gaps between keys fall into deep shadow
-float skirtAO = mix(0.16, 1.0, smoothstep(0.0, 0.46, vLocalPos.y));
+// Barely perceptible color variation in the satin surface
+float speck = (gGrainH - 0.5) * mix(0.035, 0.06, isDark) * gGrainFade;
+// Long, soft gradient down the walls; gaps between keys remain dark
+float skirtAO = mix(0.14, 1.0, smoothstep(0.0, 0.60, vLocalPos.y));
 diffuseColor.rgb = mix(basePBT, legendCol, legendMask * 0.94) * (1.0 + speck) * skirtAO;`
       )
       .replace(
         "#include <roughnessmap_fragment>",
         `float roughnessFactor = roughness;
-roughnessFactor = clamp(roughnessFactor + (gGrainR - 0.5) * 0.22 * gGrainFade, 0.3, 0.9);
+roughnessFactor = clamp(roughnessFactor + (gGrainR - 0.5) * 0.035 * gGrainFade, 0.3, 0.9);
 // Rounded edges / bevels catch a slightly softer sheen
 float bevel = 1.0 - smoothstep(0.55, 0.92, abs(vLocalNorm.y));
-roughnessFactor = mix(roughnessFactor, roughnessFactor * 0.82, bevel * step(0.25, vLocalPos.y));`
+roughnessFactor = mix(roughnessFactor, roughnessFactor * 0.78, bevel * smoothstep(0.20, 0.45, vLocalPos.y));`
       )
       .replace(
         "#include <normal_fragment_maps>",
         `#include <normal_fragment_maps>
-normal = perturbByHeight(-vViewPosition, normal, gGrainH, 0.030 * gGrainFade);`
+normal = perturbByHeight(-vViewPosition, normal, gGrainH, 0.003 * gGrainFade);`
       );
+    shader.fragmentShader = shader.fragmentShader.replace(
+      "#include <emissivemap_fragment>",
+      `#include <emissivemap_fragment>
+// Soft scattering on lighter plastic and gentle highlights on rounded edges
+{
+  vec3 vn = normalize(vLocalNorm);
+  vec3 viewDir = normalize(vViewPosition);
+  float topEdge = smoothstep(0.45, 0.78, vn.y) * (1.0 - smoothstep(0.90, 0.995, vn.y));
+  float upper = smoothstep(0.30, 0.72, vLocalPos.y);
+  float litSide = 0.65 + 0.35 * clamp(-vn.x * 0.6 - vn.z * 0.8, -1.0, 1.0);
+  float facing = clamp(dot(normal, viewDir), 0.0, 1.0);
+  float fresnel = pow(1.0 - facing, 2.0);
+
+  vec3 scatter = diffuseColor.rgb * (1.0 - isDark) * (0.025 + 0.040 * upper);
+  vec3 blackFill = vec3(1.0, 0.995, 0.985) * isDark * (1.0 - legendMask) *
+    (0.001 + 0.004 * upper * (1.0 - smoothstep(0.6, 1.0, vn.y)));
+  vec3 edgeTint = mix(vec3(0.95, 0.93, 0.89), vec3(0.30, 0.305, 0.32), isDark);
+  vec3 edgeGlow = edgeTint * (topEdge * mix(0.11, 0.30, isDark) + fresnel * upper * mix(0.02, 0.08, isDark)) * litSide;
+  totalEmissiveRadiance += scatter + blackFill + edgeGlow * (1.0 - legendMask * 0.7);
+}`
+    );
+    shader.fragmentShader = shader.fragmentShader.replace(
+      "#include <aomap_fragment>",
+      `#include <aomap_fragment>
+{
+  // Broad, soft gradient across each key, as if lit by a large overhead softbox
+  vec2 rel = vec2(vLocalPos.x / max(vKeySize.x, 0.1), vLocalPos.z / max(vKeySize.y, 0.1));
+  vec3 vn2 = normalize(vLocalNorm);
+  float wall = 1.0 - smoothstep(0.55, 0.95, vn2.y);
+  float softLight = 1.08 - 0.20 * clamp(rel.x * 0.55 + rel.y * 0.85 + 0.5, 0.0, 1.0);
+  float wallLight = mix(0.78, 1.12, clamp(0.5 - vn2.x * 0.35 - vn2.z * 0.45, 0.0, 1.0));
+  float gradient = softLight * mix(1.0, wallLight, wall);
+  reflectedLight.directDiffuse *= gradient;
+  reflectedLight.indirectDiffuse *= gradient;
+  // Keep black plastic deep while preserving soft reflections
+  float darkSpec = mix(1.0, 0.48, isDark);
+  reflectedLight.directSpecular *= darkSpec;
+  reflectedLight.indirectSpecular *= darkSpec;
+}`
+    );
   };
 
   return mat;
