@@ -1,15 +1,11 @@
 import * as THREE from "three";
 import { KeyDef, PITCH } from "./layout";
 
-// Seamless 512x512 procedural matte PBT micro-grain normal & roughness maps
-export function createPBTGrainTextures(maxAniso: number): {
-  normalMap: THREE.DataTexture;
-  roughnessMap: THREE.DataTexture;
-} {
-  const size = 256;
-  const h = new Float32Array(size * size);
-
-  // Fast deterministic periodic hash for seamless tiling
+// Seamless sandy PBT grain: fine, dense micro-speckle stored as height in R,
+// packed with a roughness variation in G. Sampled triplanar in the keycap shader
+// so tops and side walls get the same grain density.
+export function createPBTGrainTexture(maxAniso: number): THREE.DataTexture {
+  const size = 512;
   const hash = (x: number, y: number, seed: number) => {
     const px = ((x % size) + size) % size;
     const py = ((y % size) + size) % size;
@@ -18,69 +14,62 @@ export function createPBTGrainTextures(maxAniso: number): {
     return ((n ^ (n >>> 16)) >>> 0) / 4294967295;
   };
 
-  // Multi-frequency frosted PBT texture
+  // Value noise on a periodic lattice (cell = lattice spacing in texels)
+  const vnoise = (x: number, y: number, cell: number, seed: number) => {
+    const period = size / cell;
+    const gx = x / cell;
+    const gy = y / cell;
+    const x0 = Math.floor(gx);
+    const y0 = Math.floor(gy);
+    let fx = gx - x0;
+    let fy = gy - y0;
+    fx = fx * fx * (3 - 2 * fx);
+    fy = fy * fy * (3 - 2 * fy);
+    const wrap = (v: number) => ((v % period) + period) % period;
+    const h00 = hash(wrap(x0), wrap(y0), seed);
+    const h10 = hash(wrap(x0 + 1), wrap(y0), seed);
+    const h01 = hash(wrap(x0), wrap(y0 + 1), seed);
+    const h11 = hash(wrap(x0 + 1), wrap(y0 + 1), seed);
+    return (h00 * (1 - fx) + h10 * fx) * (1 - fy) + (h01 * (1 - fx) + h11 * fx) * fy;
+  };
+
+  const h = new Float32Array(size * size);
+  let lo = Infinity;
+  let hi = -Infinity;
   for (let y = 0; y < size; y++) {
     for (let x = 0; x < size; x++) {
-      const fine = hash(x, y, 1);
-      const med =
-        0.25 *
-        (hash(x >> 1, y >> 1, 2) +
-          hash((x >> 1) + 1, y >> 1, 2) +
-          hash(x >> 1, (y >> 1) + 1, 2) +
-          hash((x >> 1) + 1, (y >> 1) + 1, 2));
-      h[y * size + x] = fine * 0.62 + med * 0.38;
+      // Sandy speckle: crisp pixel grain + ~2-3 texel grains + soft large mottling
+      const crisp = hash(x, y, 1);
+      const grain = vnoise(x, y, 2, 2);
+      const grain2 = vnoise(x, y, 4, 3);
+      const soft = vnoise(x, y, 16, 4);
+      const v = crisp * 0.34 + grain * 0.36 + grain2 * 0.18 + soft * 0.12;
+      h[y * size + x] = v;
+      if (v < lo) lo = v;
+      if (v > hi) hi = v;
     }
   }
 
-  const normData = new Uint8Array(size * size * 4);
-  const roughData = new Uint8Array(size * size * 4);
-  const strength = 1.65;
-
-  for (let y = 0; y < size; y++) {
-    const ym = (y - 1 + size) % size;
-    const yp = (y + 1) % size;
-    for (let x = 0; x < size; x++) {
-      const xm = (x - 1 + size) % size;
-      const xp = (x + 1) % size;
-      const dx = (h[y * size + xp] - h[y * size + xm]) * strength;
-      const dy = (h[yp * size + x] - h[ym * size + x]) * strength;
-      const invLen = 1 / Math.hypot(dx, dy, 1);
-      const idx = (y * size + x) * 4;
-      normData[idx + 0] = Math.round((-dx * invLen * 0.5 + 0.5) * 255);
-      normData[idx + 1] = Math.round((-dy * invLen * 0.5 + 0.5) * 255);
-      normData[idx + 2] = Math.round((invLen * 0.5 + 0.5) * 255);
-      normData[idx + 3] = 255;
-
-      const rv = Math.round((0.86 + h[y * size + x] * 0.28) * 255);
-      const rc = Math.min(255, Math.max(0, rv));
-      roughData[idx + 0] = rc;
-      roughData[idx + 1] = rc;
-      roughData[idx + 2] = rc;
-      roughData[idx + 3] = 255;
-    }
+  const data = new Uint8Array(size * size * 4);
+  for (let i = 0; i < size * size; i++) {
+    const v = (h[i] - lo) / Math.max(hi - lo, 1e-6);
+    // Slight contrast boost so speckles read clearly
+    const c = Math.min(1, Math.max(0, (v - 0.5) * 1.35 + 0.5));
+    data[i * 4 + 0] = Math.round(c * 255);
+    data[i * 4 + 1] = Math.round((0.5 + (c - 0.5) * 0.8) * 255);
+    data[i * 4 + 2] = 0;
+    data[i * 4 + 3] = 255;
   }
 
-  const normalMap = new THREE.DataTexture(normData, size, size, THREE.RGBAFormat);
-  normalMap.wrapS = THREE.RepeatWrapping;
-  normalMap.wrapT = THREE.RepeatWrapping;
-  normalMap.repeat.set(5.5, 5.5);
-  normalMap.anisotropy = maxAniso;
-  normalMap.generateMipmaps = true;
-  normalMap.minFilter = THREE.LinearMipmapLinearFilter;
-  normalMap.magFilter = THREE.LinearFilter;
-  normalMap.needsUpdate = true;
-
-  const roughnessMap = new THREE.DataTexture(roughData, size, size, THREE.RGBAFormat);
-  roughnessMap.wrapS = THREE.RepeatWrapping;
-  roughnessMap.wrapT = THREE.RepeatWrapping;
-  roughnessMap.repeat.set(5.5, 5.5);
-  roughnessMap.anisotropy = maxAniso;
-  roughnessMap.generateMipmaps = true;
-  roughnessMap.minFilter = THREE.LinearMipmapLinearFilter;
-  roughnessMap.magFilter = THREE.LinearFilter;
-  roughnessMap.needsUpdate = true;
-
-  return { normalMap, roughnessMap };
+  const tex = new THREE.DataTexture(data, size, size, THREE.RGBAFormat);
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.anisotropy = maxAniso;
+  tex.generateMipmaps = true;
+  tex.minFilter = THREE.LinearMipmapLinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  tex.needsUpdate = true;
+  return tex;
 }
 
 // 2048x1024 Double-Shot Legend Atlas (16x8 grid, 128x128 per key)
@@ -152,87 +141,26 @@ export function createLegendAtlas(keys: KeyDef[], maxAniso: number): THREE.Canva
   return tex;
 }
 
-// Soft ambient-occlusion contact shadows baked for the repeating studio backplate
-export function createContactShadowMap(
-  keys: KeyDef[],
-  tileW: number,
-  tileH: number,
-  pad: number,
-  maxAniso: number
-): THREE.CanvasTexture {
-  const w = 1024;
-  const h = 512;
-  const c = document.createElement("canvas");
-  c.width = w;
-  c.height = h;
-  const ctx = c.getContext("2d")!;
-
-  ctx.fillStyle = "#ffffff";
-  ctx.fillRect(0, 0, w, h);
-
-  const sx = w / tileW;
-  const sz = h / tileH;
-
-  const passes: [number, number, number][] = [
-    [18, 0.36, 0.16],
-    [8, 0.56, 0.04],
-    [2, 0.86, -0.02],
-  ];
-
-  for (const [blur, alpha, grow] of passes) {
-    ctx.save();
-    ctx.fillStyle = `rgba(0,0,0,${alpha})`;
-    ctx.shadowColor = `rgba(0,0,0,${alpha})`;
-    ctx.shadowBlur = blur;
-    for (const k of keys) {
-      const kw = (k.w * PITCH - 0.06 + grow) * sx;
-      const kd = (k.d * PITCH - 0.06 + grow) * sz;
-      const kx = (k.x * PITCH + pad) * sx - kw * 0.5;
-      const kz = (k.z * PITCH + pad) * sz - kd * 0.5;
-      for (let ox = -1; ox <= 1; ox++) {
-        for (let oz = -1; oz <= 1; oz++) {
-          const rx = kx + ox * w;
-          const rz = kz + oz * h;
-          if (rx + kw < -24 || rx > w + 24 || rz + kd < -24 || rz > h + 24) continue;
-          ctx.fillRect(rx, rz, kw, kd);
-        }
-      }
-    }
-    ctx.restore();
-  }
-
-  const tex = new THREE.CanvasTexture(c);
-  tex.wrapS = THREE.RepeatWrapping;
-  tex.wrapT = THREE.RepeatWrapping;
-  tex.flipY = true;
-  tex.anisotropy = maxAniso;
-  tex.needsUpdate = true;
-  return tex;
-}
-
-// Custom MeshPhysicalMaterial with per-instance BoW/WoB PBT color,
-// double-shot top-dish legend projection, and subtle skirt ambient occlusion.
+// Custom MeshPhysicalMaterial with per-instance black/white PBT color,
+// triplanar sandy grain (normal bump + roughness + speckle albedo),
+// double-shot top-dish legend projection, and skirt ambient occlusion.
 export function createKeycapMaterial(
   legendAtlas: THREE.Texture,
-  normalMap: THREE.Texture,
-  roughnessMap: THREE.Texture
+  grainTex: THREE.Texture
 ): THREE.MeshPhysicalMaterial {
   const mat = new THREE.MeshPhysicalMaterial({
     color: 0xffffff,
-    roughness: 0.43,
+    roughness: 0.56,
     metalness: 0.0,
     ior: 1.49,
-    specularIntensity: 0.9,
-    clearcoat: 0.05,
-    clearcoatRoughness: 0.42,
-    normalMap,
-    normalScale: new THREE.Vector2(0.18, 0.18),
-    roughnessMap,
-    envMapIntensity: 1.15,
+    specularIntensity: 0.85,
+    clearcoat: 0.0,
+    envMapIntensity: 0.55,
   });
 
   mat.onBeforeCompile = (shader) => {
     shader.uniforms.uLegendAtlas = { value: legendAtlas };
+    shader.uniforms.uGrain = { value: grainTex };
 
     shader.vertexShader = shader.vertexShader
       .replace(
@@ -259,18 +187,58 @@ vLocalNorm = normalize(normal);`
         "#include <common>",
         `#include <common>
 uniform sampler2D uLegendAtlas;
+uniform sampler2D uGrain;
 varying vec4 vKeyStyle;
 varying vec2 vKeySize;
 varying vec3 vLocalPos;
-varying vec3 vLocalNorm;`
+varying vec3 vLocalNorm;
+float gGrainH = 0.5;
+float gGrainR = 0.5;
+float gGrainFade = 1.0;
+
+vec2 grainSample(vec2 uv) {
+  return texture2D(uGrain, uv).rg;
+}
+
+// Triplanar sample of the grain height (R) and roughness variation (G)
+void computeGrain() {
+  // One texture tile (512 texels) spans ~1.05 world units -> ~2.5 texels per speckle,
+  // roughly 35-45 speckles across a 1u key, like the reference.
+  const float grainScale = 1.35;
+  vec3 bw = pow(abs(vLocalNorm), vec3(5.0));
+  bw /= max(bw.x + bw.y + bw.z, 1e-4);
+  vec2 sx = grainSample(vLocalPos.zy * grainScale + vec2(vKeyStyle.w * 7.3, vKeyStyle.w * 3.1));
+  vec2 sy = grainSample(vLocalPos.xz * grainScale + vec2(vKeyStyle.w * 5.7, vKeyStyle.w * 9.2));
+  vec2 sz = grainSample(vLocalPos.xy * grainScale + vec2(vKeyStyle.w * 2.9, vKeyStyle.w * 6.4));
+  vec2 g = sx * bw.x + sy * bw.y + sz * bw.z;
+  gGrainH = g.r;
+  gGrainR = g.g;
+  // Fade the bump when a speckle gets smaller than a pixel (prevents shimmer when zoomed out)
+  float fw = fwidth(gGrainH);
+  gGrainFade = 1.0 - smoothstep(0.18, 0.55, fw);
+}
+
+// Bump mapping from a height field using screen-space derivatives (Mikkelsen)
+vec3 perturbByHeight(vec3 surfPos, vec3 surfNorm, float h, float strength) {
+  vec3 sigmaX = dFdx(surfPos);
+  vec3 sigmaY = dFdy(surfPos);
+  vec3 r1 = cross(sigmaY, surfNorm);
+  vec3 r2 = cross(surfNorm, sigmaX);
+  float det = dot(sigmaX, r1);
+  float dhdx = dFdx(h);
+  float dhdy = dFdy(h);
+  vec3 grad = sign(det) * (dhdx * r1 + dhdy * r2);
+  return normalize(abs(det) * surfNorm - grad * strength);
+}`
       )
       .replace(
         "#include <color_fragment>",
         `#include <color_fragment>
+computeGrain();
 float isDark = vKeyStyle.x;
-float toneVar = (vKeyStyle.w - 0.5) * 0.012;
-vec3 whitePBT = vec3(0.77, 0.755, 0.725) + toneVar;
-vec3 blackPBT = vec3(0.019, 0.0205, 0.024) + toneVar * 0.15;
+float toneVar = (vKeyStyle.w - 0.5) * 0.014;
+vec3 whitePBT = vec3(0.84, 0.815, 0.765) + toneVar;
+vec3 blackPBT = vec3(0.0125, 0.0125, 0.0135) + toneVar * 0.1;
 vec3 basePBT = mix(whitePBT, blackPBT, isDark);
 
 float topW = max(vKeySize.x - 0.44, 0.6);
@@ -287,14 +255,25 @@ if (inTop > 0.001) {
   legendMask = texture2D(uLegendAtlas, atlasUV).a * inTop;
 }
 
-vec3 legendCol = mix(vec3(0.015, 0.016, 0.019), vec3(0.80, 0.79, 0.76), isDark);
-float skirtAO = mix(0.34, 1.0, smoothstep(0.0, 0.50, vLocalPos.y));
-diffuseColor.rgb = mix(basePBT, legendCol, legendMask * 0.94) * skirtAO;`
+vec3 legendCol = mix(vec3(0.018, 0.018, 0.020), vec3(0.80, 0.79, 0.76), isDark);
+// Speckle tint: grain visible in the albedo too, stronger on charcoal keys
+float speck = (gGrainH - 0.5) * mix(0.20, 0.55, isDark) * mix(0.45, 1.0, gGrainFade);
+// Skirt AO: gaps between keys fall into deep shadow
+float skirtAO = mix(0.16, 1.0, smoothstep(0.0, 0.46, vLocalPos.y));
+diffuseColor.rgb = mix(basePBT, legendCol, legendMask * 0.94) * (1.0 + speck) * skirtAO;`
       )
       .replace(
         "#include <roughnessmap_fragment>",
-        `#include <roughnessmap_fragment>
-roughnessFactor = clamp(roughnessFactor * mix(1.0, 0.88, vKeyStyle.x), 0.24, 0.72);`
+        `float roughnessFactor = roughness;
+roughnessFactor = clamp(roughnessFactor + (gGrainR - 0.5) * 0.22 * gGrainFade, 0.3, 0.9);
+// Rounded edges / bevels catch a slightly softer sheen
+float bevel = 1.0 - smoothstep(0.55, 0.92, abs(vLocalNorm.y));
+roughnessFactor = mix(roughnessFactor, roughnessFactor * 0.82, bevel * step(0.25, vLocalPos.y));`
+      )
+      .replace(
+        "#include <normal_fragment_maps>",
+        `#include <normal_fragment_maps>
+normal = perturbByHeight(-vViewPosition, normal, gGrainH, 0.030 * gGrainFade);`
       );
   };
 

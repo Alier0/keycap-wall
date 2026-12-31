@@ -1,14 +1,13 @@
 import "./style.css";
 import * as THREE from "three";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
-import { buildAnsi104, PITCH } from "./layout";
+import { buildPacked104, PITCH } from "./layout";
+import { EffectComposer } from "three/examples/jsm/postprocessing/EffectComposer.js";
+import { RenderPass } from "three/examples/jsm/postprocessing/RenderPass.js";
+import { GTAOPass } from "three/examples/jsm/postprocessing/GTAOPass.js";
+import { OutputPass } from "three/examples/jsm/postprocessing/OutputPass.js";
 import { createStudioEnvironment } from "./studio";
-import {
-  createContactShadowMap,
-  createKeycapMaterial,
-  createLegendAtlas,
-  createPBTGrainTextures,
-} from "./materials";
+import { createKeycapMaterial, createLegendAtlas, createPBTGrainTexture } from "./materials";
 
 const canvas = document.getElementById("wall") as HTMLCanvasElement;
 const statusEl = document.getElementById("status") as HTMLDivElement;
@@ -27,14 +26,14 @@ renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, isMobile ? 1.75 : 
 renderer.setSize(window.innerWidth, window.innerHeight, false);
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 renderer.toneMapping = THREE.AgXToneMapping;
-renderer.toneMappingExposure = 1.08;
+renderer.toneMappingExposure = 1.55;
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 
 const maxAniso = Math.min(renderer.capabilities.getMaxAnisotropy(), 8);
 
 const scene = new THREE.Scene();
-scene.background = new THREE.Color(0x08090c);
+scene.background = new THREE.Color(0x030304);
 scene.environment = createStudioEnvironment(renderer);
 
 // Strictly top-down OrthographicCamera: keycaps face the viewer straight on,
@@ -43,42 +42,40 @@ const camera = new THREE.OrthographicCamera(-10, 10, 10, -10, 1, 100);
 camera.up.set(0, 0, -1);
 
 // Studio 3-point lighting rig
-const keyLight = new THREE.DirectionalLight(0xfff7ec, 2.55);
+const keyLight = new THREE.DirectionalLight(0xfff6ea, 3.4);
 keyLight.castShadow = true;
 const shadowRes = isMobile ? 1024 : 2048;
 keyLight.shadow.mapSize.set(shadowRes, shadowRes);
 keyLight.shadow.bias = -0.0004;
 keyLight.shadow.normalBias = 0.025;
-keyLight.shadow.radius = 2.6;
+keyLight.shadow.radius = 3.2;
 keyLight.shadow.camera.near = 4;
 keyLight.shadow.camera.far = 65;
 scene.add(keyLight);
 scene.add(keyLight.target);
 
-const rimLight = new THREE.DirectionalLight(0xcbe0ff, 1.15);
+const rimLight = new THREE.DirectionalLight(0xd6e2ff, 0.32);
 scene.add(rimLight);
 scene.add(rimLight.target);
 
-const hemiLight = new THREE.HemisphereLight(0xd8e0ef, 0x0d0f15, 0.25);
+const hemiLight = new THREE.HemisphereLight(0xd8e0ef, 0x050507, 0.08);
 scene.add(hemiLight);
 
 // ANSI 104-key Cherry layout
-const { keys, tileW, tileH, pad } = buildAnsi104();
+const { keys, tileH } = buildPacked104();
 const keySeeds = keys.map((_, i) => (((Math.sin(i * 127.1 + 311.7) * 43758.5453) % 1) + 1) % 1);
 
 // Textures & Materials
-const { normalMap, roughnessMap } = createPBTGrainTextures(maxAniso);
+const grainTex = createPBTGrainTexture(maxAniso);
 const legendAtlas = createLegendAtlas(keys, maxAniso);
-const contactShadowMap = createContactShadowMap(keys, tileW, tileH, pad, maxAniso);
-const keycapMaterial = createKeycapMaterial(legendAtlas, normalMap, roughnessMap);
+const keycapMaterial = createKeycapMaterial(legendAtlas, grainTex);
 
 // Dark matte anodized studio backplate underneath the wall
 const plateMat = new THREE.MeshStandardMaterial({
-  color: 0x101218,
-  roughness: 0.78,
-  metalness: 0.14,
-  map: contactShadowMap,
-  envMapIntensity: 0.55,
+  color: 0x040405,
+  roughness: 0.95,
+  metalness: 0.0,
+  envMapIntensity: 0.15,
 });
 const plateGeo = new THREE.PlaneGeometry(1, 1);
 plateGeo.rotateX(-Math.PI / 2);
@@ -101,9 +98,9 @@ const bucketsByName = new Map<string, InstBucket>();
 const keyBuckets: (InstBucket | null)[] = new Array(keys.length).fill(null);
 
 // Camera & interaction state
-let camX = 7.8 * PITCH;
-let camZ = 3.1 * PITCH;
-let viewHeight = isMobile ? 21.0 : 18.0;
+let camX = 8.0 * PITCH;
+let camZ = 3.0 * PITCH;
+let viewHeight = isMobile ? 15.0 : 13.5;
 let targetViewHeight = viewHeight;
 let velX = 0;
 let velZ = 0;
@@ -184,6 +181,41 @@ window.addEventListener("resize", () => {
 
 const dummyMat = new THREE.Matrix4();
 
+// GTAO: screen-space ambient occlusion deepens the gaps between keys.
+// Half-resolution on phones to stay smooth; disabled with ?ao=0 for debugging.
+let composer: EffectComposer | null = null;
+const aoEnabled = new URLSearchParams(location.search).get("ao") !== "0";
+if (aoEnabled) {
+  const size = renderer.getDrawingBufferSize(new THREE.Vector2());
+  const rt = new THREE.WebGLRenderTarget(size.x, size.y, {
+    type: THREE.HalfFloatType,
+    samples: isMobile ? 2 : 4,
+  });
+  composer = new EffectComposer(renderer, rt);
+  composer.addPass(new RenderPass(scene, camera));
+  const gtao = new GTAOPass(scene, camera, size.x, size.y);
+  const aoScale = isMobile ? 0.5 : 0.75;
+  gtao.setSize(Math.max(1, Math.floor(size.x * aoScale)), Math.max(1, Math.floor(size.y * aoScale)));
+  gtao.updateGtaoMaterial({
+    radius: 0.55,
+    distanceExponent: 1.4,
+    thickness: 1.0,
+    scale: 1.1,
+    samples: isMobile ? 8 : 16,
+    screenSpaceRadius: false,
+  });
+  gtao.updatePdMaterial({ lumaPhi: 10, depthPhi: 2, normalPhi: 3, radius: 4, rings: 2, samples: 8 });
+  gtao.blendIntensity = 1.0;
+  composer.addPass(gtao);
+  composer.addPass(new OutputPass());
+
+  window.addEventListener("resize", () => {
+    const s = renderer.getDrawingBufferSize(new THREE.Vector2());
+    composer!.setSize(s.x, s.y);
+    gtao.setSize(Math.max(1, Math.floor(s.x * aoScale)), Math.max(1, Math.floor(s.y * aoScale)));
+  });
+}
+
 function startLoop() {
   let lastTime = performance.now();
 
@@ -203,7 +235,6 @@ function startLoop() {
     viewHeight += (targetViewHeight - viewHeight) * (1 - Math.exp(-dt * 11));
 
     // Seamless pseudo-infinite wraparound
-    camX = ((camX % tileW) + tileW) % tileW;
     camZ = ((camZ % tileH) + tileH) % tileH;
 
     const aspect = window.innerWidth / Math.max(window.innerHeight, 1);
@@ -218,26 +249,16 @@ function startLoop() {
     camera.lookAt(camX, 0, camZ);
     camera.updateProjectionMatrix();
 
-    // Update studio backplate to cover viewport with repeating contact shadows
-    let nX = Math.ceil((halfW * 2.4) / tileW) + 2;
-    if (nX % 2 === 1) nX++;
-    let nZ = Math.ceil((halfH * 2.4) / tileH) + 2;
-    if (nZ % 2 === 1) nZ++;
-    const plateW = nX * tileW;
-    const plateH = nZ * tileH;
-    plateMesh.scale.set(plateW, 1, plateH);
-    const snapX = Math.floor(camX / tileW) * tileW;
-    const snapZ = Math.floor(camZ / tileH) * tileH;
-    plateMesh.position.set(snapX, -0.015, snapZ);
-    contactShadowMap.repeat.set(nX, nZ);
-    contactShadowMap.offset.set(0, 0);
+    // Dark plate underneath the wall, follows the camera
+    plateMesh.scale.set(halfW * 3 + 8, 1, halfH * 3 + 8);
+    plateMesh.position.set(camX, -0.02, camZ);
 
     // Move key shadow camera with viewport, snapped to shadow texels to prevent shimmer
     const shadowHalf = Math.max(halfW, halfH) * 1.15 + 3;
     const texelSize = (shadowHalf * 2) / shadowRes;
     const sx = Math.round(camX / texelSize) * texelSize;
     const sz = Math.round(camZ / texelSize) * texelSize;
-    keyLight.position.set(sx - 15, 23, sz - 12);
+    keyLight.position.set(sx - 11, 27, sz - 13);
     keyLight.target.position.set(sx, 0, sz);
     keyLight.shadow.camera.left = -shadowHalf;
     keyLight.shadow.camera.right = shadowHalf;
@@ -248,32 +269,27 @@ function startLoop() {
     rimLight.position.set(camX + 16, 13, camZ + 14);
     rimLight.target.position.set(camX, 0, camZ);
 
-    // Populate visible keycap instances across wrapped tiles
+    // Populate visible keycap instances: each row repeats with its own period,
+    // and the 6-row block repeats vertically.
     for (const b of bucketsByName.values()) b.count = 0;
 
-    const cullW = halfW + 4.0;
-    const cullH = halfH + 3.0;
-    const minTx = Math.floor((camX - cullW) / tileW) - 1;
-    const maxTx = Math.ceil((camX + cullW) / tileW) + 1;
-    const minTz = Math.floor((camZ - cullH) / tileH) - 1;
-    const maxTz = Math.ceil((camZ + cullH) / tileH) + 1;
+    const minTz = Math.floor((camZ - halfH - 3.0) / tileH) - 1;
+    const maxTz = Math.ceil((camZ + halfH + 3.0) / tileH) + 1;
 
     for (let tz = minTz; tz <= maxTz; tz++) {
-      const baseZ = tz * tileH + pad;
-      for (let tx = minTx; tx <= maxTx; tx++) {
-        const baseX = tx * tileW + pad;
-        for (let i = 0; i < keys.length; i++) {
-          const k = keys[i];
-          const wx = baseX + k.x * PITCH;
-          const wz = baseZ + k.z * PITCH;
-          if (
-            Math.abs(wx - camX) > halfW + k.w * PITCH * 0.65 ||
-            Math.abs(wz - camZ) > halfH + k.d * PITCH * 0.65
-          ) {
-            continue;
-          }
-          const b = keyBuckets[i];
-          if (!b || b.count >= b.max) continue;
+      const baseZ = tz * tileH;
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        const wz = baseZ + k.z;
+        if (Math.abs(wz - camZ) > halfH + k.d * PITCH * 0.65) continue;
+        const b = keyBuckets[i];
+        if (!b) continue;
+        const minKx = Math.floor((camX - halfW - 3.0 - k.x) / k.period) - 1;
+        const maxKx = Math.ceil((camX + halfW + 3.0 - k.x) / k.period) + 1;
+        for (let kx = minKx; kx <= maxKx; kx++) {
+          const wx = k.x + kx * k.period;
+          if (Math.abs(wx - camX) > halfW + k.w * PITCH * 0.65) continue;
+          if (b.count >= b.max) continue;
           const idx = b.count++;
           dummyMat.makeTranslation(wx, 0, wz);
           b.mesh.setMatrixAt(idx, dummyMat);
@@ -298,7 +314,8 @@ function startLoop() {
       }
     }
 
-    renderer.render(scene, camera);
+    if (composer) composer.render();
+    else renderer.render(scene, camera);
   };
 
   requestAnimationFrame(animate);
