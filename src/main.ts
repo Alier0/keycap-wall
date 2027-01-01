@@ -87,7 +87,8 @@ const plateGeo = new THREE.PlaneGeometry(1, 1);
 plateGeo.rotateX(-Math.PI / 2);
 const plateMesh = new THREE.Mesh(plateGeo, plateMat);
 plateMesh.position.y = -0.015;
-plateMesh.receiveShadow = true;
+// No keycap shadows on the background. Keycaps still receive shadows themselves.
+plateMesh.receiveShadow = false;
 scene.add(plateMesh);
 
 interface InstBucket {
