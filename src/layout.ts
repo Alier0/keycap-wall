@@ -135,7 +135,7 @@ export function buildPacked104(): { keys: KeyDef[]; tileH: number } {
         z: (rowIndex + r.d * 0.5) * PITCH,
         w: r.w,
         d: r.d,
-        dark: r.dark,
+        dark: 1, // All keycaps: charcoal satin with white legends
         top: r.top,
         sub: r.sub,
         align: r.align,
