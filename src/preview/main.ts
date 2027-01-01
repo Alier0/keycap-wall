@@ -3,7 +3,9 @@ import * as THREE from "three";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { RGBELoader } from "three/examples/jsm/loaders/RGBELoader.js";
 import { buildPacked104, PITCH } from "../layout";
-import { createCyclesMatchedKeycapMaterial, createLegendAtlas } from "./materials";
+import { createCyclesMatchedKeycapMaterial, createLegendAtlas, loadPlasticGrainTexture } from "./materials";
+import { mountPlasticSwitcher } from "./plastic-switcher";
+import plasticGrainUrl from "./plastic-grain.webp?url";
 
 const canvas = document.getElementById("wall") as HTMLCanvasElement;
 const statusEl = document.getElementById("status") as HTMLDivElement;
@@ -358,8 +360,12 @@ Promise.all([
   texLoader.loadAsync(`${base}studio/keycap-ao.png`),
   texLoader.loadAsync(`${base}studio/plate-ao.png`),
   gltfLoader.loadAsync(`${base}models/keycap-1u-uv.glb`),
+  loadPlasticGrainTexture(plasticGrainUrl, maxAniso).catch((err) => {
+    console.warn("Plastic grain texture unavailable", err);
+    return null;
+  }),
 ])
-  .then(([hdrTex, lightMap, aoMap, plateAo, gltf]) => {
+  .then(([hdrTex, lightMap, aoMap, plateAo, gltf, plasticGrain]) => {
     const pmrem = new THREE.PMREMGenerator(renderer);
     pmrem.compileEquirectangularShader();
     scene.environment = pmrem.fromEquirectangular(hdrTex).texture;
@@ -387,8 +393,14 @@ Promise.all([
       legendAtlas,
       lightMap,
       aoMap,
-      LIGHTMAP_SCALE
+      LIGHTMAP_SCALE,
+      plasticGrain
     );
+
+    mountPlasticSwitcher(keycapMaterial, () => {
+      lastCamX = NaN;
+      requestRender();
+    });
 
     const MAX_INST = 4096;
     gltf.scene.traverse((obj) => {

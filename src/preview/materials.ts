@@ -92,6 +92,55 @@ export function createLegendAtlas(keys: KeyDef[], maxAniso: number, maxTextureSi
   return tex;
 }
 
+export type PlasticVariantId = "abs" | "middle" | "pbt";
+
+export interface PlasticVariant {
+  id: PlasticVariantId;
+  label: string;
+  roughness: number;
+  ior: number;
+  specularIntensity: number;
+  roughnessVariation: number;
+  microNormal: number;
+}
+
+// Dielectric injection-molded plastics. F0 = ((ior - 1) / (ior + 1))².
+export const PLASTIC_VARIANTS: PlasticVariant[] = [
+  { id: "abs", label: "ABS сатин", roughness: 0.38, ior: 1.54, specularIntensity: 1.0,
+    roughnessVariation: 0.020, microNormal: 0.018 },
+  { id: "middle", label: "Полуматовый", roughness: 0.47, ior: 1.55, specularIntensity: 1.0,
+    roughnessVariation: 0.028, microNormal: 0.028 },
+  { id: "pbt", label: "PBT матовый", roughness: 0.59, ior: 1.57, specularIntensity: 1.0,
+    roughnessVariation: 0.036, microNormal: 0.042 },
+];
+export const DEFAULT_PLASTIC_VARIANT: PlasticVariantId = "middle";
+
+export function loadPlasticGrainTexture(url: string, maxAniso: number): Promise<THREE.Texture> {
+  return new THREE.TextureLoader().loadAsync(url).then((tex) => {
+    tex.colorSpace = THREE.NoColorSpace;
+    tex.flipY = false;
+    tex.wrapS = THREE.RepeatWrapping;
+    tex.wrapT = THREE.RepeatWrapping;
+    tex.generateMipmaps = true;
+    tex.minFilter = THREE.LinearMipmapLinearFilter;
+    tex.magFilter = THREE.LinearFilter;
+    tex.anisotropy = Math.min(maxAniso, 4);
+    tex.needsUpdate = true;
+    return tex;
+  });
+}
+
+export function applyPlasticVariant(mat: THREE.MeshPhysicalMaterial, variant: PlasticVariant): void {
+  mat.roughness = variant.roughness;
+  mat.ior = variant.ior;
+  mat.metalness = 0;
+  mat.specularIntensity = variant.specularIntensity;
+  mat.specularColor.set(0xffffff);
+  const detail = mat.userData.plasticDetail as { value: THREE.Vector2 } | undefined;
+  if (detail) detail.value.set(variant.roughnessVariation, variant.microNormal);
+  mat.userData.plasticVariant = variant.id;
+}
+
 // Physically-based black satin PBT material driven by Cycles-baked diffuse lightmap,
 // neighbor-occluded Cycles AO map, and matching Cycles studio HDRI PMREM.
 // No fake emissive rim hacks or artificial wall gradients.
@@ -99,17 +148,18 @@ export function createCyclesMatchedKeycapMaterial(
   legendAtlas: THREE.Texture,
   lightMap: THREE.Texture,
   aoMap: THREE.Texture,
-  lightMapScale: number
+  lightMapScale: number,
+  grainTexture: THREE.Texture | null = null
 ): THREE.MeshPhysicalMaterial {
   lightMap.channel = 0;
   aoMap.channel = 0;
 
   const mat = new THREE.MeshPhysicalMaterial({
     color: 0xffffff,
-    roughness: 0.46,
+    roughness: 0.47,
     metalness: 0.0,
-    ior: 1.48,
-    specularIntensity: 0.48,
+    ior: 1.55,
+    specularIntensity: 1.0,
     clearcoat: 0.0,
     envMapIntensity: 1.0,
     lightMap,
@@ -119,6 +169,11 @@ export function createCyclesMatchedKeycapMaterial(
     aoMap,
     aoMapIntensity: 1.0,
   });
+
+  const detailUniform = { value: new THREE.Vector2() };
+  mat.userData.plasticDetail = detailUniform;
+  applyPlasticVariant(mat, PLASTIC_VARIANTS.find((v) => v.id === DEFAULT_PLASTIC_VARIANT)!);
+  mat.customProgramCacheKey = () => grainTexture ? "keycap-plastic-grain-v1" : "keycap-plastic-plain-v1";
 
   mat.onBeforeCompile = (shader) => {
     shader.uniforms.uLegendAtlas = { value: legendAtlas };
@@ -193,6 +248,55 @@ diffuseColor.rgb = mix(blackPBT, legendCol, legendMask * 0.94);`
   #endif
 #endif`
       );
+    if (grainTexture) {
+      shader.uniforms.uPlasticGrain = { value: grainTexture };
+      shader.uniforms.uPlasticDetail = detailUniform;
+
+      shader.vertexShader = shader.vertexShader
+        .replace("#include <common>", `#include <common>
+varying vec3 vMicroNormal;
+varying mat3 vMicroToView;`)
+        .replace("#include <begin_vertex>", `#include <begin_vertex>
+vMicroNormal = normal;
+mat4 microMatrix = modelViewMatrix;
+#ifdef USE_INSTANCING
+  microMatrix = modelViewMatrix * instanceMatrix;
+#endif
+vMicroToView = mat3(microMatrix);`);
+
+      shader.fragmentShader = shader.fragmentShader
+        .replace("#include <common>", `#include <common>
+uniform sampler2D uPlasticGrain;
+uniform vec2 uPlasticDetail;
+varying vec3 vMicroNormal;
+varying mat3 vMicroToView;`)
+        .replace("#include <roughnessmap_fragment>", `#include <roughnessmap_fragment>
+// One world unit = 10 mm. The packed texture repeats every 4 mm.
+vec3 plasticMm = vLocalPos * 10.0;
+const float plasticTileMm = 4.0;
+vec3 plasticP = plasticMm / plasticTileMm;
+vec3 plasticW = pow(abs(normalize(vMicroNormal)), vec3(4.0));
+plasticW /= max(plasticW.x + plasticW.y + plasticW.z, 0.00001);
+vec3 grainX = texture2D(uPlasticGrain, plasticP.zy).rgb * 2.0 - 1.0;
+vec3 grainY = texture2D(uPlasticGrain, plasticP.xz).rgb * 2.0 - 1.0;
+vec3 grainZ = texture2D(uPlasticGrain, plasticP.xy).rgb * 2.0 - 1.0;
+float plasticFootprint = max(length(dFdx(plasticMm)), length(dFdy(plasticMm)));
+// Fade unresolved microdetail before it can sparkle on a phone screen.
+float plasticFade = 1.0 - smoothstep(0.035, 0.110, plasticFootprint);
+float plasticVariation = plasticW.x * grainX.b + plasticW.y * grainY.b + plasticW.z * grainZ.b;
+roughnessFactor = clamp(roughnessFactor + plasticVariation * uPlasticDetail.x, 0.05, 1.0);`)
+        .replace("#include <normal_fragment_maps>", `#include <normal_fragment_maps>
+float plasticTexelScale = 4.0;
+vec3 plasticGradient =
+  plasticW.x * vec3(0.0, grainX.g, grainX.r) +
+  plasticW.y * vec3(grainY.r, 0.0, grainY.g) +
+  plasticW.z * vec3(grainZ.r, grainZ.g, 0.0);
+plasticGradient *= plasticTexelScale * uPlasticDetail.y * plasticFade * (1.0 - 0.65 * legendMask);
+vec3 plasticGradientView = vMicroToView * plasticGradient;
+plasticGradientView -= normal * dot(normal, plasticGradientView);
+normal = normalize(normal - plasticGradientView);`);
+    }
+
   };
 
   return mat;
