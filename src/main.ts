@@ -400,7 +400,7 @@ statusEl.textContent = "Загрузка 3D-кейкапов Cherry MX…";
 statusEl.hidden = false;
 
 const loader = new GLTFLoader();
-const modelUrl = `${import.meta.env.BASE_URL}models/cherry-ansi.glb?v=smooth-2`;
+const modelUrl = `${import.meta.env.BASE_URL}models/cherry-ansi.glb`;
 
 loader.load(
   modelUrl,

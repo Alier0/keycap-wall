@@ -177,17 +177,14 @@ export function createKeycapMaterial(
         `#include <common>
 attribute vec4 aKeyStyle;
 attribute vec2 aKeySize;
-attribute float _topmask;
 varying vec4 vKeyStyle;
 varying vec2 vKeySize;
-varying float vTopMask;
 varying vec3 vLocalPos;
 varying vec3 vLocalNorm;`
       )
       .replace(
         "#include <begin_vertex>",
         `#include <begin_vertex>
-vTopMask = _topmask;
 vKeyStyle = aKeyStyle;
 vKeySize = aKeySize;
 vLocalPos = position;
@@ -202,7 +199,6 @@ uniform sampler2D uLegendAtlas;
 uniform sampler2D uGrain;
 varying vec4 vKeyStyle;
 varying vec2 vKeySize;
-varying float vTopMask;
 varying vec3 vLocalPos;
 varying vec3 vLocalNorm;
 float gGrainH = 0.5;
@@ -259,8 +255,10 @@ vec3 basePBT = mix(whitePBT, blackPBT, isDark);
 float topW = max(vKeySize.x - 0.44, 0.6);
 float topD = max(vKeySize.y - 0.52, 0.6);
 vec2 topUV = vec2(vLocalPos.x / topW + 0.5, (vLocalPos.z + 0.02) / topD + 0.5);
-// Legends are confined to the dish inside the rounded top edge.
-float inTop = smoothstep(0.98, 1.0, vTopMask);
+float inTop =
+  smoothstep(0.02, 0.08, topUV.x) * smoothstep(0.98, 0.92, topUV.x) *
+  smoothstep(0.02, 0.08, topUV.y) * smoothstep(0.98, 0.92, topUV.y) *
+  smoothstep(0.72, 0.86, vLocalNorm.y);
 
 float legendMask = 0.0;
 if (inTop > 0.001) {
@@ -281,7 +279,7 @@ diffuseColor.rgb = mix(basePBT, legendCol, legendMask * 0.94) * (1.0 + speck) * 
 roughnessFactor = clamp(roughnessFactor, 0.3, 0.9);
 // Rounded edges / bevels catch a slightly softer sheen
 float bevel = 1.0 - smoothstep(0.55, 0.92, abs(vLocalNorm.y));
-roughnessFactor = mix(roughnessFactor, 0.58, (1.0 - vTopMask) * smoothstep(0.20, 0.45, vLocalPos.y));`
+roughnessFactor = mix(roughnessFactor, roughnessFactor * 0.78, bevel * smoothstep(0.20, 0.45, vLocalPos.y));`
       )
       .replace(
         "#include <normal_fragment_maps>",
@@ -291,15 +289,22 @@ roughnessFactor = mix(roughnessFactor, 0.58, (1.0 - vTopMask) * smoothstep(0.20,
     shader.fragmentShader = shader.fragmentShader.replace(
       "#include <emissivemap_fragment>",
       `#include <emissivemap_fragment>
-// Soft scattering on lighter plastic and fill light on dark plastic
+// Soft scattering on lighter plastic and gentle highlights on rounded edges
 {
   vec3 vn = normalize(vLocalNorm);
+  vec3 viewDir = normalize(vViewPosition);
+  float topEdge = smoothstep(0.45, 0.78, vn.y) * (1.0 - smoothstep(0.90, 0.995, vn.y));
   float upper = smoothstep(0.30, 0.72, vLocalPos.y);
+  float litSide = 0.65 + 0.35 * clamp(-vn.x * 0.6 - vn.z * 0.8, -1.0, 1.0);
+  float facing = clamp(dot(normal, viewDir), 0.0, 1.0);
+  float fresnel = pow(1.0 - facing, 2.0);
 
   vec3 scatter = diffuseColor.rgb * (1.0 - isDark) * (0.025 + 0.040 * upper);
   vec3 blackFill = vec3(1.0, 0.995, 0.985) * isDark * (1.0 - legendMask) *
     (0.001 + 0.004 * upper * (1.0 - smoothstep(0.6, 1.0, vn.y)));
-  totalEmissiveRadiance += scatter + blackFill;
+  vec3 edgeTint = mix(vec3(0.95, 0.93, 0.89), vec3(0.30, 0.305, 0.32), isDark);
+  vec3 edgeGlow = edgeTint * (topEdge * mix(0.11, 0.30, isDark) + fresnel * upper * mix(0.02, 0.08, isDark)) * litSide;
+  totalEmissiveRadiance += scatter + blackFill + edgeGlow * (1.0 - legendMask * 0.7);
 }`
     );
     shader.fragmentShader = shader.fragmentShader.replace(
@@ -317,8 +322,8 @@ roughnessFactor = mix(roughnessFactor, 0.58, (1.0 - vTopMask) * smoothstep(0.20,
   reflectedLight.indirectDiffuse *= gradient;
   // Keep black plastic deep while preserving soft reflections
   float darkSpec = mix(1.0, 0.48, isDark);
-  reflectedLight.directSpecular *= darkSpec * (1.0 - 0.45 * isDark * (1.0 - vTopMask));
-  reflectedLight.indirectSpecular *= darkSpec * (1.0 - 0.35 * isDark * (1.0 - vTopMask));
+  reflectedLight.directSpecular *= darkSpec;
+  reflectedLight.indirectSpecular *= darkSpec;
 }`
     );
   };
