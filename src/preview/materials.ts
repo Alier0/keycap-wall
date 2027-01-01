@@ -301,12 +301,14 @@ export function createInspectKeycapMaterial(
       "varying vec2 vInspectUv;",
       "varying vec3 vInspectNormal;",
       "varying vec3 vInspectOffset;",
+      "varying vec3 vInspectTop;",
     ].join("\n"));
     shader.vertexShader = replace(shader.vertexShader, "#include <begin_vertex>", [
       "#include <begin_vertex>",
       "vInspectPos = (modelMatrix * vec4(transformed, 1.0)).xyz;",
       "vInspectUv = inspectUv;",
       "vInspectNormal = normal;",
+      "vInspectTop = normalize(mat3(modelMatrix) * vec3(0.0, 1.0, 0.0));",
       "vInspectOffset = mat3(modelMatrix) * (position - vec3(0.0, 0.38, 0.0)) / max(length(modelMatrix[0].xyz), 0.0001);",
     ].join("\n"));
     shader.vertexShader = replace(shader.vertexShader, "varying vec2 vInspectUv;", "attribute vec2 inspectUv;\nvarying vec2 vInspectUv;");
@@ -317,9 +319,13 @@ export function createInspectKeycapMaterial(
       "uniform float uRealtime;",
       "uniform sampler2D uInspectAO;",
       "varying vec3 vInspectOffset;",
+      "varying vec3 vInspectTop;",
       "varying vec3 vInspectPos;",
       "varying vec2 vInspectUv;",
       "varying vec3 vInspectNormal;",
+      "float inspectBevelFade() {",
+      "  return smoothstep(0.94, 0.995, dot(normalize(vInspectTop), normalize(vec3(0.0, 1.0, 0.0))));",
+      "}",
     ].join("\n"));
 
     let maps = THREE.ShaderChunk.lights_fragment_maps;
@@ -345,7 +351,7 @@ export function createInspectKeycapMaterial(
       "  float inspectEnvFalloff = mix(0.42, 1.55, smoothstep(-0.9, 0.9, dot(vInspectOffset, inspectGradN)));",
       "  float inspectUnder = 1.0 - smoothstep(-0.15, 0.35, normalize(vInspectNormal).y);",
       "  vec3 inspectAdjusted = mix(inspectBlur * inspectEnvFalloff, inspectRadianceBase, inspectUnder);",
-      "  radiance += mix(inspectRadianceBase, inspectAdjusted, uRealtime * (1.0 - smoothstep(7.325, 7.415, vLocalPos.y * 10.0) * (1.0 - smoothstep(0.985, 0.999, normalize(vInspectNormal).y))));",
+      "  radiance += mix(inspectRadianceBase, inspectAdjusted, uRealtime * (1.0 - smoothstep(7.325, 7.415, vLocalPos.y * 10.0) * (1.0 - smoothstep(0.985, 0.999, normalize(vInspectNormal).y)) * inspectBevelFade()));",
       "} else {",
       "  radiance += inspectRadianceBase;",
       "}",
@@ -356,26 +362,37 @@ export function createInspectKeycapMaterial(
     f = replace(f, "vec3 keyL = normalize(keyLightPos - vLocalPos * 0.01);",
       "vec3 keyL = normalize(mix(normalize(keyLightPos - vLocalPos * 0.01), normalize(vec3(-0.180, 0.240, -0.170)), uRealtime));");
     // Printed legend and body share the same dielectric reflection in real time.
-    f = replace(f, "stripBand * stripSide * stripRim * stripAO * (1.0 - legendMask);",
-      "stripBand * stripSide * stripRim * mix(stripAO, texture2D(uInspectAO, vInspectUv).r, uRealtime) * mix(1.0 - legendMask, 1.0, uRealtime) * mix(1.0, smoothstep(-0.1, 0.25, normalize(vInspectNormal).y), uRealtime);");
-
+    // Combine the legend and body into one albedo layer under the same reflection.
     f = replace(f, "  float stripSide = smoothstep(0.0, 0.20, dot(stripWorldN, keyL));", [
+      "  float inspectOriginalBand = stripBand;",
       "  if (uRealtime > 0.0) {",
       "    vec3 softKeyL = normalize(normalize(vec3(-0.180, 0.240, -0.170)) - vInspectOffset * 0.85);",
       "    vec3 softKeyH = normalize(softKeyL + stripWorldV);",
       "    float softCos = clamp(dot(stripWorldN, softKeyH), -1.0, 1.0);",
       "    float softAngle2 = 2.0 * (1.0 - softCos) / max(1.0 + softCos, 0.05);",
       "    float softBand = exp(-softAngle2 / (2.0 * 0.27 * 0.27));",
-      "    stripBand = mix(stripBand, softBand, uRealtime * (1.0 - smoothstep(7.325, 7.415, vLocalPos.y * 10.0) * (1.0 - smoothstep(0.985, 0.999, normalize(vInspectNormal).y))));",
+      "    stripBand = mix(stripBand, softBand, uRealtime);",
       "  }",
       "  float stripSide = smoothstep(0.0, 0.20, dot(stripWorldN, keyL));",
     ].join("\n"));
 
     const pbtF0 = "0.0492";
     f = replace(f, "  float stripRadiance = mix(6.75, 5.0, stripRough);",
+      "  vec3 inspectOriginalFresnel = stripFresnel;\n" +
       "  stripF0 = mix(stripF0, vec3(" + pbtF0 + "), uRealtime);\n" +
       "  stripFresnel = stripF0 + (vec3(1.0) - stripF0) * pow(1.0 - stripNdotV, 5.0) * (1.0 - 0.59 * uRealtime);\n" +
-      "  float stripRadiance = mix(mix(6.75, 5.0, stripRough), 1.05, uRealtime * (1.0 - smoothstep(7.325, 7.415, vLocalPos.y * 10.0) * (1.0 - smoothstep(0.985, 0.999, normalize(vInspectNormal).y))));");
+      "  float stripRadiance = mix(mix(6.75, 5.0, stripRough), 1.05, uRealtime);");
+
+    f = replace(f, "stripBand * stripSide * stripRim * stripAO * (1.0 - legendMask);",
+      "stripBand * stripSide * stripRim * mix(stripAO, texture2D(uInspectAO, vInspectUv).r, uRealtime) * mix(1.0 - legendMask, 1.0, uRealtime) * mix(1.0, smoothstep(-0.1, 0.25, normalize(vInspectNormal).y), uRealtime);");
+
+    // Blend complete reflections, preserving the original highlight on the curved bevel.
+    f = replace(f, "vec3 stripReflection = stripFresnel * stripRadiance *", [
+      "float inspectSoftAmount = (1.0 - smoothstep(7.325, 7.415, vLocalPos.y * 10.0) * (1.0 - smoothstep(0.985, 0.999, normalize(vInspectNormal).y)) * inspectBevelFade());",
+      "vec3 inspectOriginalLight = inspectOriginalFresnel * mix(6.75, 5.0, stripRough) * inspectOriginalBand;",
+      "vec3 inspectSoftLight = stripFresnel * stripRadiance * stripBand;",
+      "vec3 stripReflection = mix(inspectSoftLight, inspectOriginalLight, uRealtime * (1.0 - inspectSoftAmount)) *",
+    ].join("\n"));
 
     f = replace(f, "  totalSpecular += stripReflection;\n}", [
       "  totalSpecular += stripReflection;",
@@ -387,7 +404,7 @@ export function createInspectKeycapMaterial(
       "    float limitedLum = pbtLimit * (1.0 - exp(-specLum / pbtLimit));",
       "    vec3 limitedSpec = totalSpecular * (specLum > 0.000001 ? limitedLum / specLum : 1.0);",
       "    float specUnder = 1.0 - smoothstep(-0.15, 0.35, normalize(vInspectNormal).y);",
-      "    totalSpecular = mix(totalSpecular, limitedSpec, uRealtime * (1.0 - smoothstep(7.325, 7.415, vLocalPos.y * 10.0) * (1.0 - smoothstep(0.985, 0.999, normalize(vInspectNormal).y))) * (1.0 - specUnder));",
+      "    totalSpecular = mix(totalSpecular, limitedSpec, uRealtime * (1.0 - smoothstep(7.325, 7.415, vLocalPos.y * 10.0) * (1.0 - smoothstep(0.985, 0.999, normalize(vInspectNormal).y)) * inspectBevelFade()) * (1.0 - specUnder));",
       "  }",
       "}",
     ].join("\n"));
