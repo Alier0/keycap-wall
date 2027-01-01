@@ -248,6 +248,21 @@ diffuseColor.rgb = mix(blackPBT, legendCol, legendMask * 0.94);`
   #endif
 #endif`
       );
+    // The studio HDRI is brightest overhead, making the upward-facing top much
+    // lighter than the walls. Fade that overhead contribution across the bevel.
+    // The separate left strip light is added afterwards and remains unchanged.
+    shader.fragmentShader = shader.fragmentShader.replace(
+      "vec3 totalDiffuse = reflectedLight.directDiffuse + reflectedLight.indirectDiffuse;",
+      `{
+  vec3 overheadN = normalize(normal * mat3(viewMatrix));
+  float overhead = smoothstep(0.30, 0.98, overheadN.y);
+  reflectedLight.indirectSpecular *= mix(1.0, 0.43, overhead);
+  float overheadDiffuse = mix(1.0, 0.70, overhead);
+  reflectedLight.indirectDiffuse *= mix(overheadDiffuse, 1.0, legendMask);
+}
+vec3 totalDiffuse = reflectedLight.directDiffuse + reflectedLight.indirectDiffuse;`
+    );
+
     // Narrow left studio strip light: a long, uniform reflection along the left bevel.
     // Analytical evaluation needs no extra lights, textures, or render passes on mobile.
     shader.fragmentShader = shader.fragmentShader.replace(
@@ -262,8 +277,8 @@ diffuseColor.rgb = mix(blackPBT, legendCol, legendMask * 0.94);`
   float stripLeft = -stripR.x / max(stripRadial, 0.00001);
 
   float stripRough = clamp((roughnessFactor - 0.38) / 0.21, 0.0, 1.0);
-  float stripCore = 0.105;
-  float stripEdge = 0.255 + 0.075 * stripRough;
+  float stripCore = 0.155;
+  float stripEdge = 0.310 + 0.075 * stripRough;
   float stripDistance = abs(stripAngle - 0.455);
   float stripAA = min(fwidth(stripAngle), 0.22);
   float stripBand = 1.0 - smoothstep(
