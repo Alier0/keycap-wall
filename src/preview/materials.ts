@@ -173,7 +173,7 @@ export function createCyclesMatchedKeycapMaterial(
   const detailUniform = { value: new THREE.Vector2() };
   mat.userData.plasticDetail = detailUniform;
   applyPlasticVariant(mat, PLASTIC_VARIANTS.find((v) => v.id === DEFAULT_PLASTIC_VARIANT)!);
-  mat.customProgramCacheKey = () => grainTexture ? "keycap-plastic-grain-v1" : "keycap-plastic-plain-v1";
+  mat.customProgramCacheKey = () => grainTexture ? "keycap-plastic-grain-strip-v1" : "keycap-plastic-plain-strip-v1";
 
   mat.onBeforeCompile = (shader) => {
     shader.uniforms.uLegendAtlas = { value: legendAtlas };
@@ -248,6 +248,48 @@ diffuseColor.rgb = mix(blackPBT, legendCol, legendMask * 0.94);`
   #endif
 #endif`
       );
+    // Narrow left studio strip light: a long, uniform reflection along the left bevel.
+    // Analytical evaluation needs no extra lights, textures, or render passes on mobile.
+    shader.fragmentShader = shader.fragmentShader.replace(
+      "vec3 totalSpecular = reflectedLight.directSpecular + reflectedLight.indirectSpecular;",
+      `vec3 totalSpecular = reflectedLight.directSpecular + reflectedLight.indirectSpecular;
+{
+  vec3 stripWorldN = normalize(normal * mat3(viewMatrix));
+  vec3 stripWorldV = normalize(geometryViewDir * mat3(viewMatrix));
+  vec3 stripR = reflect(-stripWorldV, stripWorldN);
+  float stripRadial = length(stripR.xz);
+  float stripAngle = 0.5 * atan(stripRadial, stripR.y);
+  float stripLeft = -stripR.x / max(stripRadial, 0.00001);
+
+  float stripRough = clamp((roughnessFactor - 0.38) / 0.21, 0.0, 1.0);
+  float stripCore = 0.105;
+  float stripEdge = 0.255 + 0.075 * stripRough;
+  float stripDistance = abs(stripAngle - 0.455);
+  float stripAA = min(fwidth(stripAngle), 0.22);
+  float stripBand = 1.0 - smoothstep(
+    max(0.0, stripCore - stripAA * 0.5),
+    stripEdge + stripAA * 0.5,
+    stripDistance
+  );
+  // Preserve energy when the narrow reflection is filtered over a larger footprint.
+  stripBand *= stripEdge / (stripEdge + stripAA * 0.28);
+
+  float stripSide = smoothstep(0.28, 0.72, stripLeft);
+  float stripRim = smoothstep(7.325, 7.415, vLocalPos.y * 10.0);
+  float stripAO = 1.0;
+  #ifdef USE_AOMAP
+    stripAO = texture2D(aoMap, vAoMapUv).r;
+  #endif
+  vec3 stripF0 = material.specularColor;
+  float stripNdotV = saturate(dot(normal, geometryViewDir));
+  vec3 stripFresnel = stripF0 + (vec3(1.0) - stripF0) * pow(1.0 - stripNdotV, 5.0);
+  float stripRadiance = mix(13.5, 10.0, stripRough);
+  vec3 stripReflection = stripFresnel * stripRadiance *
+    stripBand * stripSide * stripRim * stripAO * (1.0 - legendMask);
+  totalSpecular += stripReflection;
+}`
+    );
+
     if (grainTexture) {
       shader.uniforms.uPlasticGrain = { value: grainTexture };
       shader.uniforms.uPlasticDetail = detailUniform;
