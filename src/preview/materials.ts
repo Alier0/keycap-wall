@@ -281,7 +281,7 @@ export function createInspectKeycapMaterial(
   const realtime = { value: 0 };
   const baseCompile = mat.onBeforeCompile;
   mat.side = THREE.FrontSide;
-  mat.customProgramCacheKey = () => ("keycap-inspect-plain-v2");
+  mat.customProgramCacheKey = () => ("keycap-inspect-soft-pbt-v3");
   const white = new THREE.DataTexture(new Uint8Array([255, 255, 255, 255]), 1, 1);
   white.needsUpdate = true;
 
@@ -300,12 +300,14 @@ export function createInspectKeycapMaterial(
       "varying vec3 vInspectPos;",
       "varying vec2 vInspectUv;",
       "varying vec3 vInspectNormal;",
+      "varying vec3 vInspectOffset;",
     ].join("\n"));
     shader.vertexShader = replace(shader.vertexShader, "#include <begin_vertex>", [
       "#include <begin_vertex>",
       "vInspectPos = (modelMatrix * vec4(transformed, 1.0)).xyz;",
       "vInspectUv = inspectUv;",
       "vInspectNormal = normal;",
+      "vInspectOffset = mat3(modelMatrix) * (position - vec3(0.0, 0.38, 0.0)) / max(length(modelMatrix[0].xyz), 0.0001);",
     ].join("\n"));
     shader.vertexShader = replace(shader.vertexShader, "varying vec2 vInspectUv;", "attribute vec2 inspectUv;\nvarying vec2 vInspectUv;");
 
@@ -314,6 +316,7 @@ export function createInspectKeycapMaterial(
       "#include <common>",
       "uniform float uRealtime;",
       "uniform sampler2D uInspectAO;",
+      "varying vec3 vInspectOffset;",
       "varying vec3 vInspectPos;",
       "varying vec2 vInspectUv;",
       "varying vec3 vInspectNormal;",
@@ -324,12 +327,70 @@ export function createInspectKeycapMaterial(
       "vec3 lightMapIrradiance = lightMapTexel.rgb * lightMapIntensity * (1.0 - uRealtime);");
     maps = replace(maps, "iblIrradiance += getIBLIrradiance( geometryNormal );",
       "iblIrradiance += getIBLIrradiance( geometryNormal ) * uRealtime * 0.85;");
+    // Nearby, broadly diffused studio lights: reflections vary across the flat top
+    // even though the inspection camera is orthographic. Diffuse lighting is unchanged.
+    maps = replace(maps, "radiance += getIBLRadiance( geometryViewDir, geometryNormal, material.roughness );", [
+      "#if defined( ENVMAP_TYPE_CUBE_UV )",
+      "vec3 inspectRadianceBase = getIBLRadiance( geometryViewDir, geometryNormal, material.roughness );",
+      "if (uRealtime > 0.0) {",
+      "  vec3 inspectR = reflect(-geometryViewDir * mat3(viewMatrix), geometryNormal * mat3(viewMatrix));",
+      "  inspectR = normalize(inspectR - vInspectOffset * 0.72);",
+      "  vec3 inspectEnvR = envMapRotation * inspectR;",
+      "  vec3 inspectBlur = 0.60 * textureCubeUV(envMap, inspectEnvR, max(material.roughness, 0.85)).rgb",
+      "    + 0.40 * textureCubeUV(envMap, inspectEnvR, 1.0).rgb;",
+      "  inspectBlur *= envMapIntensity;",
+      "  float inspectLum = dot(inspectBlur, vec3(0.2126, 0.7152, 0.0722));",
+      "  inspectBlur /= 1.0 + inspectLum / 1.6;",
+      "  vec3 inspectGradN = normalize(vec3(-0.70, 0.0, -0.70));",
+      "  float inspectEnvFalloff = mix(0.42, 1.55, smoothstep(-0.9, 0.9, dot(vInspectOffset, inspectGradN)));",
+      "  float inspectUnder = 1.0 - smoothstep(-0.15, 0.35, normalize(vInspectNormal).y);",
+      "  vec3 inspectAdjusted = mix(inspectBlur * inspectEnvFalloff, inspectRadianceBase, inspectUnder);",
+      "  radiance += mix(inspectRadianceBase, inspectAdjusted, uRealtime * (1.0 - smoothstep(7.325, 7.415, vLocalPos.y * 10.0) * (1.0 - smoothstep(0.985, 0.999, normalize(vInspectNormal).y))));",
+      "} else {",
+      "  radiance += inspectRadianceBase;",
+      "}",
+      "#endif",
+    ].join("\n"));
     f = replace(f, "#include <lights_fragment_maps>", maps);
 
     f = replace(f, "vec3 keyL = normalize(keyLightPos - vLocalPos * 0.01);",
       "vec3 keyL = normalize(mix(normalize(keyLightPos - vLocalPos * 0.01), normalize(vec3(-0.180, 0.240, -0.170)), uRealtime));");
+    // Printed legend and body share the same dielectric reflection in real time.
     f = replace(f, "stripBand * stripSide * stripRim * stripAO * (1.0 - legendMask);",
-      "stripBand * stripSide * stripRim * mix(stripAO, texture2D(uInspectAO, vInspectUv).r, uRealtime) * (1.0 - legendMask) * mix(1.0, smoothstep(-0.1, 0.25, normalize(vInspectNormal).y), uRealtime);");
+      "stripBand * stripSide * stripRim * mix(stripAO, texture2D(uInspectAO, vInspectUv).r, uRealtime) * mix(1.0 - legendMask, 1.0, uRealtime) * mix(1.0, smoothstep(-0.1, 0.25, normalize(vInspectNormal).y), uRealtime);");
+
+    f = replace(f, "  float stripSide = smoothstep(0.0, 0.20, dot(stripWorldN, keyL));", [
+      "  if (uRealtime > 0.0) {",
+      "    vec3 softKeyL = normalize(normalize(vec3(-0.180, 0.240, -0.170)) - vInspectOffset * 0.85);",
+      "    vec3 softKeyH = normalize(softKeyL + stripWorldV);",
+      "    float softCos = clamp(dot(stripWorldN, softKeyH), -1.0, 1.0);",
+      "    float softAngle2 = 2.0 * (1.0 - softCos) / max(1.0 + softCos, 0.05);",
+      "    float softBand = exp(-softAngle2 / (2.0 * 0.27 * 0.27));",
+      "    stripBand = mix(stripBand, softBand, uRealtime * (1.0 - smoothstep(7.325, 7.415, vLocalPos.y * 10.0) * (1.0 - smoothstep(0.985, 0.999, normalize(vInspectNormal).y))));",
+      "  }",
+      "  float stripSide = smoothstep(0.0, 0.20, dot(stripWorldN, keyL));",
+    ].join("\n"));
+
+    const pbtF0 = "0.0492";
+    f = replace(f, "  float stripRadiance = mix(6.75, 5.0, stripRough);",
+      "  stripF0 = mix(stripF0, vec3(" + pbtF0 + "), uRealtime);\n" +
+      "  stripFresnel = stripF0 + (vec3(1.0) - stripF0) * pow(1.0 - stripNdotV, 5.0) * (1.0 - 0.59 * uRealtime);\n" +
+      "  float stripRadiance = mix(mix(6.75, 5.0, stripRough), 1.05, uRealtime * (1.0 - smoothstep(7.325, 7.415, vLocalPos.y * 10.0) * (1.0 - smoothstep(0.985, 0.999, normalize(vInspectNormal).y))));");
+
+    f = replace(f, "  totalSpecular += stripReflection;\n}", [
+      "  totalSpecular += stripReflection;",
+      "  if (uRealtime > 0.0) {",
+      "    // Smoothly limit the combined reflection to a matte dielectric level.",
+      "    float pbtFresnel = 0.0492 + (1.0 - 0.0492) * 0.41 * pow(1.0 - stripNdotV, 5.0);",
+      "    float pbtLimit = pbtFresnel * 2.2;",
+      "    float specLum = max(dot(totalSpecular, vec3(0.2126, 0.7152, 0.0722)), 0.0);",
+      "    float limitedLum = pbtLimit * (1.0 - exp(-specLum / pbtLimit));",
+      "    vec3 limitedSpec = totalSpecular * (specLum > 0.000001 ? limitedLum / specLum : 1.0);",
+      "    float specUnder = 1.0 - smoothstep(-0.15, 0.35, normalize(vInspectNormal).y);",
+      "    totalSpecular = mix(totalSpecular, limitedSpec, uRealtime * (1.0 - smoothstep(7.325, 7.415, vLocalPos.y * 10.0) * (1.0 - smoothstep(0.985, 0.999, normalize(vInspectNormal).y))) * (1.0 - specUnder));",
+      "  }",
+      "}",
+    ].join("\n"));
 
     f = replace(f, "vec3 totalDiffuse = reflectedLight.directDiffuse + reflectedLight.indirectDiffuse;", [
       "if (uRealtime > 0.0) {",
@@ -342,6 +403,10 @@ export function createInspectKeycapMaterial(
       "  // Soft studio fill from the viewer makes the underside readable without changing its material.",
       "  vec3 fillL = normalize(vec3(-0.35, 0.85, 0.40));",
       "  float fillDiffuse = (0.55 + 0.75 * max(dot(rtN, fillL), 0.0)) * underside;",
+      "  // Fill the shadow side so the printed legend stays visible when the top turns away from the key.",
+      "  float shadowSide = 1.0 - smoothstep(0.20, 0.70, dot(rtN, rtL));",
+      "  float upperTop = smoothstep(0.35, 0.85, normalize(vInspectNormal).y);",
+      "  fillDiffuse += shadowSide * upperTop * (0.30 + 0.55 * max(dot(rtN, fillL), 0.0));",
       "  reflectedLight.indirectDiffuse += diffuseColor.rgb * (rtDiffuse * 0.72 + fillDiffuse) * uRealtime;",
       "  reflectedLight.indirectDiffuse *= rtOcc;",
       "  reflectedLight.indirectSpecular *= mix(1.0, rtAo, uRealtime);",
