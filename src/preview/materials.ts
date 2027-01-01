@@ -216,7 +216,7 @@ diffuseColor.rgb = mix(blackPBT, legendCol, legendMask * 0.94);`
       );
     // The studio HDRI is brightest overhead, making the upward-facing top much
     // lighter than the walls. Fade that overhead contribution across the bevel.
-    // The separate left strip light is added afterwards and remains unchanged.
+    // The specular key light is added afterwards from the same upper-left direction.
     shader.fragmentShader = shader.fragmentShader.replace(
       "vec3 totalDiffuse = reflectedLight.directDiffuse + reflectedLight.indirectDiffuse;",
       `{
@@ -229,7 +229,7 @@ diffuseColor.rgb = mix(blackPBT, legendCol, legendMask * 0.94);`
 vec3 totalDiffuse = reflectedLight.directDiffuse + reflectedLight.indirectDiffuse;`
     );
 
-    // Narrow left studio strip light: a long, uniform reflection along the left bevel.
+    // Specular reflection aligned with the upper-left key softbox used for the Cycles bake.
     // Analytical evaluation needs no extra lights, textures, or render passes on mobile.
     shader.fragmentShader = shader.fragmentShader.replace(
       "vec3 totalSpecular = reflectedLight.directSpecular + reflectedLight.indirectSpecular;",
@@ -237,16 +237,18 @@ vec3 totalDiffuse = reflectedLight.directDiffuse + reflectedLight.indirectDiffus
 {
   vec3 stripWorldN = normalize(normal * mat3(viewMatrix));
   vec3 stripWorldV = normalize(geometryViewDir * mat3(viewMatrix));
-  vec3 stripR = reflect(-stripWorldV, stripWorldN);
-  float stripRadial = length(stripR.xz);
-  float stripAngle = 0.5 * atan(stripRadial, stripR.y);
-  float stripLeft = -stripR.x / max(stripRadial, 0.00001);
+  // Blender key position (-0.18, 0.17, 0.24) m converted to Three.js Y-up.
+  const vec3 keyLightPos = vec3(-0.180, 0.240, -0.170);
+  vec3 keyL = normalize(keyLightPos - vLocalPos * 0.01);
+  vec3 keyH = normalize(keyL + stripWorldV);
+  // Peak reflection occurs where the surface normal equals the half-vector.
+  float keyAngle = atan(length(cross(stripWorldN, keyH)), dot(stripWorldN, keyH));
 
   float stripRough = clamp((roughnessFactor - 0.38) / 0.21, 0.0, 1.0);
   float stripCore = 0.155;
   float stripEdge = 0.310 + 0.075 * stripRough;
-  float stripDistance = abs(stripAngle - 0.455);
-  float stripAA = min(fwidth(stripAngle), 0.22);
+  float stripDistance = keyAngle;
+  float stripAA = min(fwidth(keyAngle), 0.22);
   float stripBand = 1.0 - smoothstep(
     max(0.0, stripCore - stripAA * 0.5),
     stripEdge + stripAA * 0.5,
@@ -255,7 +257,7 @@ vec3 totalDiffuse = reflectedLight.directDiffuse + reflectedLight.indirectDiffus
   // Preserve energy when the narrow reflection is filtered over a larger footprint.
   stripBand *= stripEdge / (stripEdge + stripAA * 0.28);
 
-  float stripSide = smoothstep(0.28, 0.72, stripLeft);
+  float stripSide = smoothstep(0.0, 0.20, dot(stripWorldN, keyL));
   float stripRim = smoothstep(7.325, 7.415, vLocalPos.y * 10.0);
   float stripAO = 1.0;
   #ifdef USE_AOMAP
