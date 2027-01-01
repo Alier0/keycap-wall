@@ -92,6 +92,23 @@ export function createLegendAtlas(keys: KeyDef[], maxAniso: number, maxTextureSi
   return tex;
 }
 
+// Temporary shared control: both the wall and the inspected key use the same grain.
+const grainStorageKey = "keycap-preview-grain-mm";
+export const plasticGrainSize = { value: 4 };
+try {
+  const saved = Number(localStorage.getItem(grainStorageKey));
+  if (Number.isFinite(saved) && saved >= 2 && saved <= 40) plasticGrainSize.value = saved;
+} catch {
+  // Storage can be unavailable in private browsing.
+}
+
+export function setPlasticGrainSize(mm: number, persist = false) {
+  plasticGrainSize.value = Math.max(2, Math.min(40, mm));
+  if (persist) {
+    try { localStorage.setItem(grainStorageKey, String(plasticGrainSize.value)); } catch {}
+  }
+}
+
 export function loadPlasticGrainTexture(url: string, maxAniso: number): Promise<THREE.Texture> {
   return new THREE.TextureLoader().loadAsync(url).then((tex) => {
     tex.colorSpace = THREE.NoColorSpace;
@@ -275,6 +292,7 @@ vec3 totalDiffuse = reflectedLight.directDiffuse + reflectedLight.indirectDiffus
 
     if (grainTexture) {
       shader.uniforms.uPlasticGrain = { value: grainTexture };
+      shader.uniforms.uPlasticTileMm = plasticGrainSize;
       shader.uniforms.uPlasticDetail = detailUniform;
 
       shader.vertexShader = shader.vertexShader
@@ -293,19 +311,29 @@ vMicroToView = mat3(microMatrix);`);
         .replace("#include <common>", `#include <common>
 uniform sampler2D uPlasticGrain;
 uniform vec2 uPlasticDetail;
+uniform float uPlasticTileMm;
+vec3 plasticGrainSample(vec2 q) {
+  vec3 a = texture2D(uPlasticGrain, q).rgb * 2.0 - 1.0;
+  if (abs(uPlasticTileMm - 4.0) < 0.001) return a;
+  vec2 f = fract(q);
+  vec2 edge = min(f, 1.0 - f);
+  float w = smoothstep(0.0, 0.12, min(edge.x, edge.y));
+  vec3 b = texture2D(uPlasticGrain, q + vec2(0.5)).rgb * 2.0 - 1.0;
+  return (a * w + b * (1.0 - w)) / sqrt(w * w + (1.0 - w) * (1.0 - w));
+}
 varying vec3 vMicroNormal;
 varying mat3 vMicroToView;`)
         .replace("#include <roughnessmap_fragment>", `#include <roughnessmap_fragment>
-// One world unit = 10 mm. The packed texture repeats every 4 mm.
+// One world unit = 10 mm. Default repeat is every 4 mm.
 vec3 plasticMm = vLocalPos * 10.0;
-const float plasticTileMm = 4.0;
+float plasticTileMm = uPlasticTileMm;
 vec3 plasticP = plasticMm / plasticTileMm;
 vec3 plasticW = pow(abs(normalize(vMicroNormal)), vec3(4.0));
 plasticW /= max(plasticW.x + plasticW.y + plasticW.z, 0.00001);
-vec3 grainX = texture2D(uPlasticGrain, plasticP.zy).rgb * 2.0 - 1.0;
-vec3 grainY = texture2D(uPlasticGrain, plasticP.xz).rgb * 2.0 - 1.0;
-vec3 grainZ = texture2D(uPlasticGrain, plasticP.xy).rgb * 2.0 - 1.0;
-float plasticFootprint = max(length(dFdx(plasticMm)), length(dFdy(plasticMm)));
+vec3 grainX = plasticGrainSample(plasticP.zy);
+vec3 grainY = plasticGrainSample(plasticP.xz);
+vec3 grainZ = plasticGrainSample(plasticP.xy);
+float plasticFootprint = max(length(dFdx(plasticMm)), length(dFdy(plasticMm))) * (4.0 / plasticTileMm);
 // Fade unresolved microdetail before it can sparkle on a phone screen.
 float plasticFade = 1.0 - smoothstep(0.035, 0.110, plasticFootprint);
 float plasticVariation = plasticW.x * grainX.b + plasticW.y * grainY.b + plasticW.z * grainZ.b;
@@ -327,58 +355,114 @@ normal = normalize(normal - plasticGradientView);`);
   return mat;
 }
 
-// Inspect mode: the same P` shader, but lighting can crossfade from the baked
-// Cycles lightmap/AO to real-time studio lighting (HDRI diffuse + upper-left key light).
-// The key light is fixed in world space, so the inspected key shades correctly when rotated.
+
+// Inspected key: same PBT, crossfading from baked lighting to world-space real-time
+// lighting. Only rotation-independent AO remains baked in the final state.
 export function createInspectKeycapMaterial(
   legendAtlas: THREE.Texture,
   lightMap: THREE.Texture,
   aoMap: THREE.Texture,
   lightMapScale: number,
-  grainTexture: THREE.Texture | null = null
+  grainTexture: THREE.Texture | null = null,
+  inspectAO: THREE.Texture | null = null
 ): { material: THREE.MeshPhysicalMaterial; realtime: { value: number } } {
   const mat = createCyclesMatchedKeycapMaterial(legendAtlas, lightMap, aoMap, lightMapScale, grainTexture);
   const realtime = { value: 0 };
   const baseCompile = mat.onBeforeCompile;
-  mat.customProgramCacheKey = () => (grainTexture ? "keycap-inspect-grain-v1" : "keycap-inspect-plain-v1");
+  mat.side = THREE.FrontSide;
+  mat.customProgramCacheKey = () => (grainTexture ? "keycap-inspect-grain-v2" : "keycap-inspect-plain-v2");
+  const white = new THREE.DataTexture(new Uint8Array([255, 255, 255, 255]), 1, 1);
+  white.needsUpdate = true;
+
   mat.onBeforeCompile = (shader, renderer) => {
     baseCompile.call(mat, shader, renderer);
     shader.uniforms.uRealtime = realtime;
+    shader.uniforms.uInspectAO = { value: inspectAO ?? white };
 
-    shader.vertexShader = shader.vertexShader
-      .replace("#include <common>", `#include <common>\nvarying vec3 vInspectPos;`)
-      .replace("#include <begin_vertex>", `#include <begin_vertex>\n{\n  vec4 inspectP = vec4(transformed, 1.0);\n  #ifdef USE_INSTANCING\n    inspectP = instanceMatrix * inspectP;\n  #endif\n  vInspectPos = (modelMatrix * inspectP).xyz;\n}`);
+    const replace = (source: string, a: string, b: string) => {
+      if (!source.includes(a)) throw new Error("inspect shader anchor missing: " + a);
+      return source.split(a).join(b);
+    };
 
-    shader.fragmentShader = shader.fragmentShader
-      .replace("#include <common>", `#include <common>\nuniform float uRealtime;\nvarying vec3 vInspectPos;`)
-      .replace(
-        "vec3 lightMapIrradiance = lightMapTexel.rgb * lightMapIntensity;",
-        "vec3 lightMapIrradiance = lightMapTexel.rgb * lightMapIntensity * (1.0 - uRealtime);"
-      )
-      .replace(
-        "iblIrradiance += getIBLIrradiance( geometryNormal );",
-        "iblIrradiance += getIBLIrradiance( geometryNormal ) * uRealtime;"
-      );
+    shader.vertexShader = replace(shader.vertexShader, "#include <common>", [
+      "#include <common>",
+      "varying vec3 vInspectPos;",
+      "varying vec2 vInspectUv;",
+      "varying vec3 vInspectNormal;",
+    ].join("\n"));
+    shader.vertexShader = replace(shader.vertexShader, "#include <begin_vertex>", [
+      "#include <begin_vertex>",
+      "vInspectPos = (modelMatrix * vec4(transformed, 1.0)).xyz;",
+      "vInspectUv = inspectUv;",
+      "vInspectNormal = normal;",
+    ].join("\n"));
+    shader.vertexShader = replace(shader.vertexShader, "varying vec2 vInspectUv;", "attribute vec2 inspectUv;\nvarying vec2 vInspectUv;");
 
-    const oldL = "vec3 keyL = normalize(keyLightPos - vLocalPos * 0.01);";
-    if (!shader.fragmentShader.includes(oldL)) throw new Error("inspect shader: key light anchor missing");
-    shader.fragmentShader = shader.fragmentShader.replace(
-      oldL,
-      `vec3 keyL = normalize(keyLightPos - vLocalPos * 0.01);\n  if (uRealtime > 0.0) {\n    vec3 keyWorldL = normalize(keyLightPos - vInspectPos * 0.01);\n    keyL = normalize(mix(keyL, keyWorldL, uRealtime));\n  }`
-    );
-    shader.fragmentShader = shader.fragmentShader.replace(
-      "float stripRim = smoothstep(7.325, 7.415, vLocalPos.y * 10.0);",
-      "float stripRim = mix(smoothstep(7.325, 7.415, vLocalPos.y * 10.0), 1.0, uRealtime);"
-    );
-    shader.fragmentShader = shader.fragmentShader.replace(
-      "stripBand * stripSide * stripRim * stripAO * (1.0 - legendMask);",
-      "stripBand * stripSide * stripRim * mix(stripAO, 1.0, uRealtime) * (1.0 - legendMask);"
-    );
+    let f = shader.fragmentShader;
+    f = replace(f, "#include <common>", [
+      "#include <common>",
+      "uniform float uRealtime;",
+      "uniform sampler2D uInspectAO;",
+      "varying vec3 vInspectPos;",
+      "varying vec2 vInspectUv;",
+      "varying vec3 vInspectNormal;",
+    ].join("\n"));
 
-    shader.fragmentShader = shader.fragmentShader.replace(
+    let maps = THREE.ShaderChunk.lights_fragment_maps;
+    maps = replace(maps, "vec3 lightMapIrradiance = lightMapTexel.rgb * lightMapIntensity;",
+      "vec3 lightMapIrradiance = lightMapTexel.rgb * lightMapIntensity * (1.0 - uRealtime);");
+    maps = replace(maps, "iblIrradiance += getIBLIrradiance( geometryNormal );",
+      "iblIrradiance += getIBLIrradiance( geometryNormal ) * uRealtime * 0.85;");
+    f = replace(f, "#include <lights_fragment_maps>", maps);
+
+    f = replace(f, "vec3 keyL = normalize(keyLightPos - vLocalPos * 0.01);",
+      "vec3 keyL = normalize(mix(normalize(keyLightPos - vLocalPos * 0.01), normalize(vec3(-0.180, 0.240, -0.170)), uRealtime));");
+    f = replace(f, "stripBand * stripSide * stripRim * stripAO * (1.0 - legendMask);",
+      "stripBand * stripSide * stripRim * mix(stripAO, texture2D(uInspectAO, vInspectUv).r, uRealtime) * (1.0 - legendMask) * mix(1.0, smoothstep(-0.1, 0.25, normalize(vInspectNormal).y), uRealtime);");
+
+    f = replace(f, "vec3 totalDiffuse = reflectedLight.directDiffuse + reflectedLight.indirectDiffuse;", [
+      "if (uRealtime > 0.0) {",
+      "  vec3 rtN = normalize(normal * mat3(viewMatrix));",
+      "  vec3 rtL = normalize(vec3(-0.180, 0.240, -0.170));",
+      "  float rtAo = texture2D(uInspectAO, vInspectUv).r;",
+      "  float rtDiffuse = max(dot(rtN, rtL), 0.0);",
+      "  float underside = 1.0 - smoothstep(-0.15, 0.35, normalize(vInspectNormal).y);",
+      "  float rtOcc = mix(1.0, mix(rtAo * rtAo, pow(rtAo, 1.25), underside), uRealtime);",
+      "  // Soft studio fill from the viewer makes the underside readable without changing its material.",
+      "  vec3 fillL = normalize(vec3(-0.35, 0.85, 0.40));",
+      "  float fillDiffuse = (0.55 + 0.75 * max(dot(rtN, fillL), 0.0)) * underside;",
+      "  reflectedLight.indirectDiffuse += diffuseColor.rgb * (rtDiffuse * 0.72 + fillDiffuse) * uRealtime;",
+      "  reflectedLight.indirectDiffuse *= rtOcc;",
+      "  reflectedLight.indirectSpecular *= mix(1.0, rtAo, uRealtime);",
+      "  vec3 fillSpec = diffuseColor.rgb * underside * (0.30 + 0.65 * max(dot(rtN, fillL), 0.0));",
+      "  reflectedLight.indirectSpecular += fillSpec * rtOcc * uRealtime;",
+      "}",
       "vec3 totalDiffuse = reflectedLight.directDiffuse + reflectedLight.indirectDiffuse;",
-      `if (uRealtime > 0.0) {\n    vec3 rtN = normalize(normal * mat3(viewMatrix));\n    vec3 rtL = normalize(vec3(-0.180, 0.240, -0.170));\n    float rtWrap = clamp((dot(rtN, rtL) + 0.25) / 1.25, 0.0, 1.0);\n    reflectedLight.indirectDiffuse += diffuseColor.rgb * rtWrap * 0.62 * uRealtime;\n  }\nvec3 totalDiffuse = reflectedLight.directDiffuse + reflectedLight.indirectDiffuse;`
-    );
+    ].join("\n"));
+    shader.fragmentShader = f;
   };
   return { material: mat, realtime };
+}
+
+// Smooth fade of the remaining wall into the background. The wall stays opaque
+// and writes depth, so overlapping keycaps never show through one another.
+export interface WallFade {
+  amount: { value: number };
+  color: { value: THREE.Vector3 };
+}
+export function createWallFade(): WallFade {
+  return { amount: { value: 0 }, color: { value: new THREE.Vector3() } };
+}
+export function applyWallFadeShader(mat: THREE.Material, fade: WallFade) {
+  const baseCompile = mat.onBeforeCompile;
+  const baseKey = mat.customProgramCacheKey();
+  mat.onBeforeCompile = (shader, renderer) => {
+    baseCompile.call(mat, shader, renderer);
+    shader.uniforms.uWallFade = fade.amount;
+    shader.uniforms.uWallFadeColor = fade.color;
+    shader.fragmentShader = shader.fragmentShader
+      .replace("#include <common>", "#include <common>\nuniform float uWallFade;\nuniform vec3 uWallFadeColor;")
+      .replace("#include <colorspace_fragment>", "#include <colorspace_fragment>\ngl_FragColor.rgb = mix(gl_FragColor.rgb, uWallFadeColor, uWallFade);");
+  };
+  mat.customProgramCacheKey = () => baseKey + "-wall-fade-v1";
 }

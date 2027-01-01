@@ -3,7 +3,7 @@ import * as THREE from "three";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { RGBELoader } from "three/examples/jsm/loaders/RGBELoader.js";
 import { buildPacked104, PITCH } from "../layout";
-import { createCyclesMatchedKeycapMaterial, createInspectKeycapMaterial, createLegendAtlas, loadPlasticGrainTexture } from "./materials";
+import { applyWallFadeShader, createWallFade, createCyclesMatchedKeycapMaterial, createInspectKeycapMaterial, createLegendAtlas, loadPlasticGrainTexture } from "./materials";
 import { createInspectMode, Placement } from "./inspect";
 import plasticGrainUrl from "./plastic-grain.webp?url";
 
@@ -269,7 +269,7 @@ function animate(now: number) {
 
   let drawX = camX;
   let drawZ = camZ;
-  if (!moving) {
+  if (!moving && !inspecting) {
     const worldPerPx = viewHeight / Math.max(renderer.domElement.height, 1);
     drawX = Math.round(camX / worldPerPx) * worldPerPx;
     drawZ = Math.round(camZ / worldPerPx) * worldPerPx;
@@ -384,12 +384,13 @@ Promise.all([
   texLoader.loadAsync(`${base}studio/plate-ao.png`),
   gltfLoader.loadAsync(`${base}models/keycap-1u-uv.glb`),
   gltfLoader.loadAsync(`${base}models/keycap-1u-full.glb`),
+  texLoader.loadAsync(`${base}studio/keycap-inspect-ao.png`),
   loadPlasticGrainTexture(plasticGrainUrl, maxAniso).catch((err) => {
     console.warn("Plastic grain texture unavailable", err);
     return null;
   }),
 ])
-  .then(([hdrTex, lightMap, aoMap, plateAo, gltf, fullGltf, plasticGrain]) => {
+  .then(([hdrTex, lightMap, aoMap, plateAo, gltf, fullGltf, inspectAo, plasticGrain]) => {
     const pmrem = new THREE.PMREMGenerator(renderer);
     pmrem.compileEquirectangularShader();
     scene.environment = pmrem.fromEquirectangular(hdrTex).texture;
@@ -455,7 +456,15 @@ Promise.all([
       if (obj instanceof THREE.Mesh && !fullGeometry) fullGeometry = obj.geometry as THREE.BufferGeometry;
     });
     if (fullGeometry) {
-      const insp = createInspectKeycapMaterial(legendAtlas, lightMap, aoMap, LIGHTMAP_SCALE, plasticGrain);
+      inspectAo.colorSpace = THREE.NoColorSpace;
+      inspectAo.flipY = false;
+      inspectAo.needsUpdate = true;
+      const wallFade = createWallFade();
+      applyWallFadeShader(keycapMaterial, wallFade);
+      applyWallFadeShader(plateMat, wallFade);
+      keycapMaterial.needsUpdate = true;
+      plateMat.needsUpdate = true;
+      const insp = createInspectKeycapMaterial(legendAtlas, lightMap, aoMap, LIGHTMAP_SCALE, plasticGrain, inspectAo);
       inspect = createInspectMode({
 
         scene,
@@ -467,6 +476,7 @@ Promise.all([
         wallMaterial: keycapMaterial,
         inspectMaterial: insp.material,
         realtime: insp.realtime,
+        wallFade,
         fullGeometry,
         placements: () => placements,
         view: () => ({ x: camera.position.x, z: camera.position.z, h: viewHeight }),

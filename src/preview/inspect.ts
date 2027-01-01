@@ -1,7 +1,9 @@
 import * as THREE from "three";
+import { plasticGrainSize, setPlasticGrainSize } from "./materials";
+import type { WallFade } from "./materials";
 
 // Inspect mode for the preview wall: tap a keycap, it lifts and spins to the
-// centre while the rest of the wall dissolves and lighting crossfades to real-time.
+// centre while the rest of the wall fades out and lighting crossfades to real-time.
 
 export interface Placement {
   x: number;
@@ -21,6 +23,7 @@ export interface InspectHost {
   wallMaterial: THREE.MeshPhysicalMaterial;
   inspectMaterial: THREE.MeshPhysicalMaterial;
   realtime: { value: number };
+  wallFade: WallFade;
   fullGeometry: THREE.BufferGeometry;
   placements: () => Placement[];
   view: () => { x: number; z: number; h: number };
@@ -46,8 +49,15 @@ export function createInspectMode(host: InspectHost) {
   const geo = host.fullGeometry.clone();
   const styleArr = new Float32Array(4);
   const styleAttr = new THREE.InstancedBufferAttribute(styleArr, 4);
+  const aoUv = geo.getAttribute("uv1");
+  if (aoUv) geo.setAttribute("inspectUv", aoUv);
   geo.setAttribute("aKeyStyle", styleAttr);
+  // Keep geometry local coordinates for legends; offset the child so the pivot
+  // is exactly at the bounding-box center of the full keycap.
+  geo.computeBoundingBox();
+  const modelCenter = geo.boundingBox!.getCenter(new THREE.Vector3());
   const keyMesh = new THREE.Mesh(geo, host.inspectMaterial);
+  keyMesh.position.copy(modelCenter).negate();
   keyMesh.frustumCulled = false;
   pivot.add(keyMesh);
   scene.add(pivot);
@@ -61,6 +71,64 @@ export function createInspectMode(host: InspectHost) {
     "border:1px solid rgba(255,255,255,0.14);background:rgba(255,255,255,0.06);color:rgba(236,234,228,0.7);" +
     "font-size:22px;line-height:32px;padding:0;opacity:0;pointer-events:none;transition:opacity .35s ease;z-index:5;";
   document.body.appendChild(closeBtn);
+
+  const grainPanel = document.createElement("div");
+  grainPanel.className = "grain-scale-control";
+  grainPanel.style.cssText =
+    "position:fixed;left:50%;transform:translateX(-50%);bottom:max(18px,env(safe-area-inset-bottom));" +
+    "width:min(320px,calc(100vw - 32px));padding:10px 16px 6px;border-radius:16px;" +
+    "background:rgba(28,29,33,.88);border:1px solid rgba(255,255,255,.12);color:rgba(245,244,238,.88);" +
+    "font:13px/1.3 -apple-system,BlinkMacSystemFont,'SF Pro Display',Inter,sans-serif;" +
+    "opacity:0;visibility:hidden;pointer-events:none;transition:opacity .25s ease,visibility .25s;z-index:5;" +
+    "touch-action:none;user-select:none;-webkit-user-select:none;";
+  const grainRow = document.createElement("div");
+  grainRow.style.cssText = "display:flex;justify-content:space-between;align-items:center;gap:12px;";
+  const grainLabel = document.createElement("label");
+  grainLabel.htmlFor = "grain-scale";
+  grainLabel.textContent = "Масштаб фактуры";
+  const grainValue = document.createElement("output");
+  grainValue.htmlFor.add("grain-scale");
+  grainValue.style.cssText = "font-variant-numeric:tabular-nums;color:rgba(245,244,238,.65);";
+  const grainSlider = document.createElement("input");
+  grainSlider.id = "grain-scale";
+  grainSlider.type = "range";
+  grainSlider.min = "0";
+  grainSlider.max = "1000";
+  grainSlider.step = "1";
+  grainSlider.style.cssText = "display:block;width:100%;height:36px;margin:2px 0 0;touch-action:none;accent-color:#d8d6ce;cursor:pointer;";
+  const syncGrain = () => {
+    grainSlider.value = String(Math.round(Math.log(plasticGrainSize.value / 2) / Math.log(40 / 2) * 1000));
+    const text = plasticGrainSize.value.toFixed(1) + " мм";
+    grainValue.textContent = text;
+    grainSlider.setAttribute("aria-valuetext", text);
+  };
+  syncGrain();
+  const changeGrain = (persist: boolean) => {
+    const t = Number(grainSlider.value) / 1000;
+    const mm = t === 0 ? 2 : t === 1 ? 40 : 2 * Math.pow(40 / 2, t);
+    setPlasticGrainSize(Math.round(mm * 10) / 10, persist);
+    const text = plasticGrainSize.value.toFixed(1) + " мм";
+    grainValue.textContent = text;
+    grainSlider.setAttribute("aria-valuetext", text);
+    host.requestRender();
+  };
+  grainSlider.addEventListener("input", () => changeGrain(false));
+  grainSlider.addEventListener("change", () => changeGrain(true));
+  for (const type of ["pointerdown", "pointermove", "pointerup", "pointercancel", "touchstart", "touchmove", "wheel", "click"]) {
+    grainPanel.addEventListener(type, (e) => e.stopPropagation(), { passive: true });
+  }
+  grainRow.append(grainLabel, grainValue);
+  grainPanel.append(grainRow, grainSlider);
+  document.body.appendChild(grainPanel);
+
+  let grainVisible = false;
+  function showGrain(show: boolean) {
+    if (show === grainVisible) return;
+    grainVisible = show;
+    grainPanel.style.opacity = show ? "1" : "0";
+    grainPanel.style.visibility = show ? "visible" : "hidden";
+    grainPanel.style.pointerEvents = show ? "auto" : "none";
+  }
 
   type Mode = "wall" | "entering" | "inspect" | "exiting";
   let mode: Mode = "wall";
@@ -91,19 +159,8 @@ export function createInspectMode(host: InspectHost) {
   let lastX = 0, lastY = 0, lastMoveT = 0;
   let pinchDist = 0;
   let dragging = false;
-  let prevArc = new THREE.Vector3();
   let lastRotAxis = new THREE.Vector3(0, 1, 0);
   let lastRotSpeed = 0;
-
-  function arcball(x: number, y: number) {
-    const w = window.innerWidth, h = window.innerHeight;
-    const s = Math.min(w, h);
-    const vx = (2 * x - w) / s;
-    const vy = (h - 2 * y) / s;
-    const r2 = vx * vx + vy * vy;
-    const vz = r2 <= 0.5 ? Math.sqrt(1 - r2) : 0.5 / Math.sqrt(r2);
-    return new THREE.Vector3(vx, vy, vz).normalize();
-  }
 
   function pickKey(x: number, y: number): Placement | null {
     // Top-down orthographic camera: screen right = +X, screen down = +Z.
@@ -141,7 +198,7 @@ export function createInspectMode(host: InspectHost) {
 
   function open(p: Placement) {
     selected = p;
-    slot.set(p.x, 0, p.z);
+    slot.set(p.x, 0, p.z).add(modelCenter);
     const v = host.view();
     centre.set(v.x, 1.2, v.z);
     targetScale = computeTargetScale();
@@ -175,23 +232,22 @@ export function createInspectMode(host: InspectHost) {
     const visible = fade < 0.999;
     for (const b of host.buckets) b.visible = visible;
     host.plate.visible = visible;
-    const fading = fade > 0.001;
-    for (const m of [host.wallMaterial, host.plateMaterial]) {
-      if (m.transparent !== fading) {
-        m.transparent = fading;
-        m.alphaHash = fading;
-        m.needsUpdate = true;
-      }
-      m.opacity = 1 - fade;
-    }
+    host.wallFade.amount.value = fade;
     host.realtime.value = fade;
-    (scene.background as THREE.Color).copy(bg).lerp(inspectBg, fade);
+    showGrain(mode === "inspect");
+    const background = scene.background as THREE.Color;
+    background.copy(bg).lerp(inspectBg, fade);
+    background.getRGB(fadeColor, THREE.SRGBColorSpace);
+    host.wallFade.color.value.set(fadeColor.r, fadeColor.g, fadeColor.b);
   }
 
   const qSpin = new THREE.Quaternion();
   const qTilt = new THREE.Quaternion();
   const qTmp = new THREE.Quaternion();
   const tiltAxis = new THREE.Vector3(1, 0, 0);
+  const camRight = new THREE.Vector3();
+  const camUp = new THREE.Vector3();
+  const fadeColor = { r: 0, g: 0, b: 0 };
 
   // progress u: 0 = in slot, 1 = presented
   function pose(u: number) {
@@ -212,7 +268,7 @@ export function createInspectMode(host: InspectHost) {
       animT += dt;
       const u = clamp(animT / ENTER_S, 0, 1);
       fade = clamp(animT / FADE_S, 0, 1);
-      fade = easeOut(fade);
+      fade = fade * fade * (3 - 2 * fade);
       pose(u);
       if (u >= 1) {
         mode = "inspect";
@@ -225,7 +281,7 @@ export function createInspectMode(host: InspectHost) {
       const u = clamp(animT / EXIT_S, 0, 1);
       // lighting and wall return during the second half, when the key faces up again
       const f = clamp((animT - (EXIT_S - FADE_S - 0.15)) / FADE_S, 0, 1);
-      fade = 1 - easeOut(f);
+      fade = 1 - f * f * (3 - 2 * f);
       // unwind user rotation gradually so it lands aligned
       if (u < 1) {
         const k = Math.exp(-dt * 6);
@@ -274,7 +330,6 @@ export function createInspectMode(host: InspectHost) {
       dragging = true;
       inertiaSpeed = 0;
       lastX = e.clientX; lastY = e.clientY; lastMoveT = performance.now();
-      prevArc = arcball(e.clientX, e.clientY);
       downX = e.clientX; downY = e.clientY; downT = performance.now(); moved = false; multi = false;
       lastRotSpeed = 0;
     } else if (pts.size === 2) {
@@ -302,18 +357,23 @@ export function createInspectMode(host: InspectHost) {
       if (pinchDist > 8 && d > 8) userScale = clamp(userScale * (d / pinchDist), 0.7, 1.6);
       pinchDist = d;
     } else if (pts.size === 1 && dragging) {
-      const cur = arcball(e.clientX, e.clientY);
-      const q = new THREE.Quaternion().setFromUnitVectors(prevArc, cur);
-      qUser.premultiply(q);
-      const angle = 2 * Math.acos(clamp(q.w, -1, 1));
+      const dx = e.clientX - lastX;
+      const dy = e.clientY - lastY;
+      camera.getWorldQuaternion(qTilt);
+      camRight.set(1, 0, 0).applyQuaternion(qTilt);
+      camUp.set(0, 1, 0).applyQuaternion(qTilt);
+      const sensitivity = Math.PI / Math.max(180, Math.min(window.innerWidth, window.innerHeight) * 0.85);
+      const distance = Math.hypot(dx, dy);
       const now = performance.now();
       const dtm = Math.max(now - lastMoveT, 1) / 1000;
-      if (angle > 1e-5) {
-        const s = Math.sqrt(Math.max(1 - q.w * q.w, 1e-12));
-        lastRotAxis.set(q.x / s, q.y / s, q.z / s);
-        lastRotSpeed = angle / dtm;
+      if (distance > 0) {
+        // Horizontal drag -> camera up; vertical drag -> camera right.
+        // Premultiplication applies both in fixed world/camera space.
+        lastRotAxis.copy(camUp).multiplyScalar(dx).addScaledVector(camRight, dy).normalize();
+        qTmp.setFromAxisAngle(lastRotAxis, distance * sensitivity);
+        qUser.premultiply(qTmp).normalize();
+        lastRotSpeed = distance * sensitivity / dtm;
       }
-      prevArc = cur;
       lastMoveT = now;
       lastX = e.clientX; lastY = e.clientY;
     }
@@ -343,7 +403,8 @@ export function createInspectMode(host: InspectHost) {
       if (mode === "inspect" && isTap && !hitsInspected(e.clientX, e.clientY)) close();
     } else if (pts.size === 1) {
       const a = Array.from(pts.values())[0];
-      prevArc = arcball(a.x, a.y);
+      lastX = a.x; lastY = a.y;
+      lastRotSpeed = 0;
       lastMoveT = performance.now();
     }
     host.requestRender();
@@ -355,6 +416,7 @@ export function createInspectMode(host: InspectHost) {
     host.buckets[selected.bucket].setMatrixAt(selected.index, zeroM);
     host.buckets[selected.bucket].instanceMatrix.needsUpdate = true;
   }
+
 
   return {
     hideSelected,
