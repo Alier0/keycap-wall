@@ -3,7 +3,8 @@ import * as THREE from "three";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { RGBELoader } from "three/examples/jsm/loaders/RGBELoader.js";
 import { buildPacked104, PITCH } from "../layout";
-import { createCyclesMatchedKeycapMaterial, createLegendAtlas, loadPlasticGrainTexture } from "./materials";
+import { createCyclesMatchedKeycapMaterial, createInspectKeycapMaterial, createLegendAtlas, loadPlasticGrainTexture } from "./materials";
+import { createInspectMode, Placement } from "./inspect";
 import plasticGrainUrl from "./plastic-grain.webp?url";
 
 const canvas = document.getElementById("wall") as HTMLCanvasElement;
@@ -84,6 +85,10 @@ let lastPinchDist = 0;
 
 const onPointerDown = (e: PointerEvent) => {
   canvas.setPointerCapture(e.pointerId);
+  if (inspect && inspect.onDown(e)) {
+    pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    return;
+  }
   pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
   canvas.classList.add("dragging");
   velX = 0;
@@ -98,6 +103,7 @@ const onPointerDown = (e: PointerEvent) => {
 const onPointerMove = (e: PointerEvent) => {
   const prev = pointers.get(e.pointerId);
   if (!prev) return;
+  if (inspect && inspect.onMove(e)) return;
   const cur = { x: e.clientX, y: e.clientY };
 
   if (pointers.size === 1) {
@@ -127,6 +133,7 @@ const onPointerMove = (e: PointerEvent) => {
 };
 
 const onPointerUp = (e: PointerEvent) => {
+  if (inspect) inspect.onUp(e);
   pointers.delete(e.pointerId);
   if (pointers.size < 2) lastPinchDist = 0;
   if (pointers.size === 0) canvas.classList.remove("dragging");
@@ -135,6 +142,7 @@ const onPointerUp = (e: PointerEvent) => {
 
 const onWheel = (e: WheelEvent) => {
   e.preventDefault();
+  if (inspect && inspect.active()) return;
   targetViewHeight = Math.max(
     MIN_VIEW_H,
     Math.min(MAX_VIEW_H, targetViewHeight * Math.exp(e.deltaY * 0.0011))
@@ -203,6 +211,10 @@ function governQuality(frameMs: number, moving: boolean) {
   }
 }
 
+let inspect: ReturnType<typeof createInspectMode> | null = null;
+let inspectWasActive = false;
+const placements: Placement[] = [];
+
 let lastCamX = NaN;
 let lastCamZ = NaN;
 let lastViewH = NaN;
@@ -214,6 +226,7 @@ function animate(now: number) {
   const frameMs = now - lastFrame;
   const dt = Math.min(frameMs * 0.001, 0.05);
   lastFrame = now;
+  if (inspect) inspect.update(dt);
 
   if (pointers.size === 0) {
     camX += velX * dt;
@@ -236,11 +249,15 @@ function animate(now: number) {
   const halfH = viewHeight * 0.5;
   const halfW = halfH * aspect;
 
+  const inspecting = inspect !== null && inspect.active();
+  const inspectBusy = inspect !== null && inspect.busy();
+
   const moving =
     pointers.size > 0 ||
     velX !== 0 ||
     velZ !== 0 ||
-    viewHeight !== targetViewHeight;
+    viewHeight !== targetViewHeight ||
+    inspectBusy;
 
   if (moving) {
     if (pixelRatio > motionDpr() + 0.01) setPixelRatio(motionDpr());
@@ -259,6 +276,8 @@ function animate(now: number) {
   }
 
   const changed =
+    inspecting ||
+    inspectWasActive ||
     drawX !== lastCamX ||
     drawZ !== lastCamZ ||
     viewHeight !== lastViewH ||
@@ -287,6 +306,8 @@ function animate(now: number) {
     }
 
     for (const b of bucketsByName.values()) b.count = 0;
+    placements.length = 0;
+    const bucketList = Array.from(bucketsByName.values());
 
     const minTz = Math.floor((drawZ - halfH - 3.0) / tileH) - 1;
     const maxTz = Math.ceil((drawZ + halfH + 3.0) / tileH) + 1;
@@ -308,6 +329,7 @@ function animate(now: number) {
           const idx = b.count++;
           dummyMat.makeTranslation(wx, 0, wz);
           b.mesh.setMatrixAt(idx, dummyMat);
+          placements.push({ x: wx, z: wz, key: i, bucket: bucketList.indexOf(b), index: idx });
           const s4 = idx * 4;
           b.styleArr[s4 + 0] = k.dark;
           b.styleArr[s4 + 1] = i % 16;
@@ -333,12 +355,14 @@ function animate(now: number) {
     lastViewH = viewHeight;
     lastHalfW = halfW;
     lastHalfH = halfH;
+    if (inspect && inspect.active()) inspect.hideSelected();
     renderer.render(scene, camera);
   }
+  inspectWasActive = inspecting;
 
   governQuality(frameMs, moving);
 
-  if (moving || pointers.size > 0) {
+  if (moving || pointers.size > 0 || inspectBusy) {
     requestAnimationFrame(animate);
   } else {
     loopRunning = false;
@@ -359,12 +383,13 @@ Promise.all([
   texLoader.loadAsync(`${base}studio/keycap-ao.png`),
   texLoader.loadAsync(`${base}studio/plate-ao.png`),
   gltfLoader.loadAsync(`${base}models/keycap-1u-uv.glb`),
+  gltfLoader.loadAsync(`${base}models/keycap-1u-full.glb`),
   loadPlasticGrainTexture(plasticGrainUrl, maxAniso).catch((err) => {
     console.warn("Plastic grain texture unavailable", err);
     return null;
   }),
 ])
-  .then(([hdrTex, lightMap, aoMap, plateAo, gltf, plasticGrain]) => {
+  .then(([hdrTex, lightMap, aoMap, plateAo, gltf, fullGltf, plasticGrain]) => {
     const pmrem = new THREE.PMREMGenerator(renderer);
     pmrem.compileEquirectangularShader();
     scene.environment = pmrem.fromEquirectangular(hdrTex).texture;
@@ -423,6 +448,31 @@ Promise.all([
 
     for (let i = 0; i < keys.length; i++) {
       keyBuckets[i] = bucketsByName.get(keys[i].meshName.replace(/[^a-zA-Z0-9_-]/g, "")) ?? null;
+    }
+
+    let fullGeometry: THREE.BufferGeometry | null = null;
+    fullGltf.scene.traverse((obj) => {
+      if (obj instanceof THREE.Mesh && !fullGeometry) fullGeometry = obj.geometry as THREE.BufferGeometry;
+    });
+    if (fullGeometry) {
+      const insp = createInspectKeycapMaterial(legendAtlas, lightMap, aoMap, LIGHTMAP_SCALE, plasticGrain);
+      inspect = createInspectMode({
+
+        scene,
+        camera,
+        canvas,
+        buckets: Array.from(bucketsByName.values()).map((b) => b.mesh),
+        plate: plateMesh,
+        plateMaterial: plateMat,
+        wallMaterial: keycapMaterial,
+        inspectMaterial: insp.material,
+        realtime: insp.realtime,
+        fullGeometry,
+        placements: () => placements,
+        view: () => ({ x: camera.position.x, z: camera.position.z, h: viewHeight }),
+        requestRender,
+        keyStyle: (key: number) => [keys[key].dark, key % 16, Math.floor(key / 16), keySeeds[key]],
+      });
     }
 
     statusEl.hidden = true;

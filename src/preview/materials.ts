@@ -326,3 +326,59 @@ normal = normalize(normal - plasticGradientView);`);
 
   return mat;
 }
+
+// Inspect mode: the same P` shader, but lighting can crossfade from the baked
+// Cycles lightmap/AO to real-time studio lighting (HDRI diffuse + upper-left key light).
+// The key light is fixed in world space, so the inspected key shades correctly when rotated.
+export function createInspectKeycapMaterial(
+  legendAtlas: THREE.Texture,
+  lightMap: THREE.Texture,
+  aoMap: THREE.Texture,
+  lightMapScale: number,
+  grainTexture: THREE.Texture | null = null
+): { material: THREE.MeshPhysicalMaterial; realtime: { value: number } } {
+  const mat = createCyclesMatchedKeycapMaterial(legendAtlas, lightMap, aoMap, lightMapScale, grainTexture);
+  const realtime = { value: 0 };
+  const baseCompile = mat.onBeforeCompile;
+  mat.customProgramCacheKey = () => (grainTexture ? "keycap-inspect-grain-v1" : "keycap-inspect-plain-v1");
+  mat.onBeforeCompile = (shader, renderer) => {
+    baseCompile.call(mat, shader, renderer);
+    shader.uniforms.uRealtime = realtime;
+
+    shader.vertexShader = shader.vertexShader
+      .replace("#include <common>", `#include <common>\nvarying vec3 vInspectPos;`)
+      .replace("#include <begin_vertex>", `#include <begin_vertex>\n{\n  vec4 inspectP = vec4(transformed, 1.0);\n  #ifdef USE_INSTANCING\n    inspectP = instanceMatrix * inspectP;\n  #endif\n  vInspectPos = (modelMatrix * inspectP).xyz;\n}`);
+
+    shader.fragmentShader = shader.fragmentShader
+      .replace("#include <common>", `#include <common>\nuniform float uRealtime;\nvarying vec3 vInspectPos;`)
+      .replace(
+        "vec3 lightMapIrradiance = lightMapTexel.rgb * lightMapIntensity;",
+        "vec3 lightMapIrradiance = lightMapTexel.rgb * lightMapIntensity * (1.0 - uRealtime);"
+      )
+      .replace(
+        "iblIrradiance += getIBLIrradiance( geometryNormal );",
+        "iblIrradiance += getIBLIrradiance( geometryNormal ) * uRealtime;"
+      );
+
+    const oldL = "vec3 keyL = normalize(keyLightPos - vLocalPos * 0.01);";
+    if (!shader.fragmentShader.includes(oldL)) throw new Error("inspect shader: key light anchor missing");
+    shader.fragmentShader = shader.fragmentShader.replace(
+      oldL,
+      `vec3 keyL = normalize(keyLightPos - vLocalPos * 0.01);\n  if (uRealtime > 0.0) {\n    vec3 keyWorldL = normalize(keyLightPos - vInspectPos * 0.01);\n    keyL = normalize(mix(keyL, keyWorldL, uRealtime));\n  }`
+    );
+    shader.fragmentShader = shader.fragmentShader.replace(
+      "float stripRim = smoothstep(7.325, 7.415, vLocalPos.y * 10.0);",
+      "float stripRim = mix(smoothstep(7.325, 7.415, vLocalPos.y * 10.0), 1.0, uRealtime);"
+    );
+    shader.fragmentShader = shader.fragmentShader.replace(
+      "stripBand * stripSide * stripRim * stripAO * (1.0 - legendMask);",
+      "stripBand * stripSide * stripRim * mix(stripAO, 1.0, uRealtime) * (1.0 - legendMask);"
+    );
+
+    shader.fragmentShader = shader.fragmentShader.replace(
+      "vec3 totalDiffuse = reflectedLight.directDiffuse + reflectedLight.indirectDiffuse;",
+      `if (uRealtime > 0.0) {\n    vec3 rtN = normalize(normal * mat3(viewMatrix));\n    vec3 rtL = normalize(vec3(-0.180, 0.240, -0.170));\n    float rtWrap = clamp((dot(rtN, rtL) + 0.25) / 1.25, 0.0, 1.0);\n    reflectedLight.indirectDiffuse += diffuseColor.rgb * rtWrap * 0.62 * uRealtime;\n  }\nvec3 totalDiffuse = reflectedLight.directDiffuse + reflectedLight.indirectDiffuse;`
+    );
+  };
+  return { material: mat, realtime };
+}
