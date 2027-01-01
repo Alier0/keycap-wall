@@ -1,5 +1,4 @@
 import * as THREE from "three";
-import { plasticGrainSize, setPlasticGrainSize } from "./materials";
 import type { WallFade } from "./materials";
 
 // Inspect mode for the preview wall: tap a keycap, it lifts and spins to the
@@ -71,64 +70,6 @@ export function createInspectMode(host: InspectHost) {
     "border:1px solid rgba(255,255,255,0.14);background:rgba(255,255,255,0.06);color:rgba(236,234,228,0.7);" +
     "font-size:22px;line-height:32px;padding:0;opacity:0;pointer-events:none;transition:opacity .35s ease;z-index:5;";
   document.body.appendChild(closeBtn);
-
-  const grainPanel = document.createElement("div");
-  grainPanel.className = "grain-scale-control";
-  grainPanel.style.cssText =
-    "position:fixed;left:50%;transform:translateX(-50%);bottom:max(18px,env(safe-area-inset-bottom));" +
-    "width:min(320px,calc(100vw - 32px));padding:10px 16px 6px;border-radius:16px;" +
-    "background:rgba(28,29,33,.88);border:1px solid rgba(255,255,255,.12);color:rgba(245,244,238,.88);" +
-    "font:13px/1.3 -apple-system,BlinkMacSystemFont,'SF Pro Display',Inter,sans-serif;" +
-    "opacity:0;visibility:hidden;pointer-events:none;transition:opacity .25s ease,visibility .25s;z-index:5;" +
-    "touch-action:none;user-select:none;-webkit-user-select:none;";
-  const grainRow = document.createElement("div");
-  grainRow.style.cssText = "display:flex;justify-content:space-between;align-items:center;gap:12px;";
-  const grainLabel = document.createElement("label");
-  grainLabel.htmlFor = "grain-scale";
-  grainLabel.textContent = "Масштаб фактуры";
-  const grainValue = document.createElement("output");
-  grainValue.htmlFor.add("grain-scale");
-  grainValue.style.cssText = "font-variant-numeric:tabular-nums;color:rgba(245,244,238,.65);";
-  const grainSlider = document.createElement("input");
-  grainSlider.id = "grain-scale";
-  grainSlider.type = "range";
-  grainSlider.min = "0";
-  grainSlider.max = "1000";
-  grainSlider.step = "1";
-  grainSlider.style.cssText = "display:block;width:100%;height:36px;margin:2px 0 0;touch-action:none;accent-color:#d8d6ce;cursor:pointer;";
-  const syncGrain = () => {
-    grainSlider.value = String(Math.round(Math.log(plasticGrainSize.value / 2) / Math.log(40 / 2) * 1000));
-    const text = plasticGrainSize.value.toFixed(1) + " мм";
-    grainValue.textContent = text;
-    grainSlider.setAttribute("aria-valuetext", text);
-  };
-  syncGrain();
-  const changeGrain = (persist: boolean) => {
-    const t = Number(grainSlider.value) / 1000;
-    const mm = t === 0 ? 2 : t === 1 ? 40 : 2 * Math.pow(40 / 2, t);
-    setPlasticGrainSize(Math.round(mm * 10) / 10, persist);
-    const text = plasticGrainSize.value.toFixed(1) + " мм";
-    grainValue.textContent = text;
-    grainSlider.setAttribute("aria-valuetext", text);
-    host.requestRender();
-  };
-  grainSlider.addEventListener("input", () => changeGrain(false));
-  grainSlider.addEventListener("change", () => changeGrain(true));
-  for (const type of ["pointerdown", "pointermove", "pointerup", "pointercancel", "touchstart", "touchmove", "wheel", "click"]) {
-    grainPanel.addEventListener(type, (e) => e.stopPropagation(), { passive: true });
-  }
-  grainRow.append(grainLabel, grainValue);
-  grainPanel.append(grainRow, grainSlider);
-  document.body.appendChild(grainPanel);
-
-  let grainVisible = false;
-  function showGrain(show: boolean) {
-    if (show === grainVisible) return;
-    grainVisible = show;
-    grainPanel.style.opacity = show ? "1" : "0";
-    grainPanel.style.visibility = show ? "visible" : "hidden";
-    grainPanel.style.pointerEvents = show ? "auto" : "none";
-  }
 
   type Mode = "wall" | "entering" | "inspect" | "exiting";
   let mode: Mode = "wall";
@@ -234,7 +175,6 @@ export function createInspectMode(host: InspectHost) {
     host.plate.visible = visible;
     host.wallFade.amount.value = fade;
     host.realtime.value = fade;
-    showGrain(mode === "inspect");
     const background = scene.background as THREE.Color;
     background.copy(bg).lerp(inspectBg, fade);
     background.getRGB(fadeColor, THREE.SRGBColorSpace);

@@ -92,36 +92,11 @@ export function createLegendAtlas(keys: KeyDef[], maxAniso: number, maxTextureSi
   return tex;
 }
 
-// Temporary shared control: both the wall and the inspected key use the same grain.
-const grainStorageKey = "keycap-preview-grain-mm";
-export const plasticGrainSize = { value: 4 };
+// Clear the obsolete texture-scale setting left by earlier preview versions.
 try {
-  const saved = Number(localStorage.getItem(grainStorageKey));
-  if (Number.isFinite(saved) && saved >= 2 && saved <= 40) plasticGrainSize.value = saved;
+  localStorage.removeItem("keycap-preview-grain-mm");
 } catch {
   // Storage can be unavailable in private browsing.
-}
-
-export function setPlasticGrainSize(mm: number, persist = false) {
-  plasticGrainSize.value = Math.max(2, Math.min(40, mm));
-  if (persist) {
-    try { localStorage.setItem(grainStorageKey, String(plasticGrainSize.value)); } catch {}
-  }
-}
-
-export function loadPlasticGrainTexture(url: string, maxAniso: number): Promise<THREE.Texture> {
-  return new THREE.TextureLoader().loadAsync(url).then((tex) => {
-    tex.colorSpace = THREE.NoColorSpace;
-    tex.flipY = false;
-    tex.wrapS = THREE.RepeatWrapping;
-    tex.wrapT = THREE.RepeatWrapping;
-    tex.generateMipmaps = true;
-    tex.minFilter = THREE.LinearMipmapLinearFilter;
-    tex.magFilter = THREE.LinearFilter;
-    tex.anisotropy = Math.min(maxAniso, 4);
-    tex.needsUpdate = true;
-    return tex;
-  });
 }
 
 // Physically-based black matte PBT material driven by Cycles-baked diffuse lightmap,
@@ -131,8 +106,7 @@ export function createCyclesMatchedKeycapMaterial(
   legendAtlas: THREE.Texture,
   lightMap: THREE.Texture,
   aoMap: THREE.Texture,
-  lightMapScale: number,
-  grainTexture: THREE.Texture | null = null
+  lightMapScale: number
 ): THREE.MeshPhysicalMaterial {
   lightMap.channel = 0;
   aoMap.channel = 0;
@@ -153,10 +127,8 @@ export function createCyclesMatchedKeycapMaterial(
     aoMapIntensity: 1.0,
   });
 
-  // Roughness variation and micro-normal strength of matte PBT.
-  const detailUniform = { value: new THREE.Vector2(0.036, 0.042) };
   mat.specularColor.set(0xffffff);
-  mat.customProgramCacheKey = () => grainTexture ? "keycap-plastic-grain-strip-v1" : "keycap-plastic-plain-strip-v1";
+  mat.customProgramCacheKey = () => "keycap-plastic-plain-strip-v1";
 
   mat.onBeforeCompile = (shader) => {
     shader.uniforms.uLegendAtlas = { value: legendAtlas };
@@ -290,66 +262,6 @@ vec3 totalDiffuse = reflectedLight.directDiffuse + reflectedLight.indirectDiffus
 }`
     );
 
-    if (grainTexture) {
-      shader.uniforms.uPlasticGrain = { value: grainTexture };
-      shader.uniforms.uPlasticTileMm = plasticGrainSize;
-      shader.uniforms.uPlasticDetail = detailUniform;
-
-      shader.vertexShader = shader.vertexShader
-        .replace("#include <common>", `#include <common>
-varying vec3 vMicroNormal;
-varying mat3 vMicroToView;`)
-        .replace("#include <begin_vertex>", `#include <begin_vertex>
-vMicroNormal = normal;
-mat4 microMatrix = modelViewMatrix;
-#ifdef USE_INSTANCING
-  microMatrix = modelViewMatrix * instanceMatrix;
-#endif
-vMicroToView = mat3(microMatrix);`);
-
-      shader.fragmentShader = shader.fragmentShader
-        .replace("#include <common>", `#include <common>
-uniform sampler2D uPlasticGrain;
-uniform vec2 uPlasticDetail;
-uniform float uPlasticTileMm;
-vec3 plasticGrainSample(vec2 q) {
-  vec3 a = texture2D(uPlasticGrain, q).rgb * 2.0 - 1.0;
-  if (abs(uPlasticTileMm - 4.0) < 0.001) return a;
-  vec2 f = fract(q);
-  vec2 edge = min(f, 1.0 - f);
-  float w = smoothstep(0.0, 0.12, min(edge.x, edge.y));
-  vec3 b = texture2D(uPlasticGrain, q + vec2(0.5)).rgb * 2.0 - 1.0;
-  return (a * w + b * (1.0 - w)) / sqrt(w * w + (1.0 - w) * (1.0 - w));
-}
-varying vec3 vMicroNormal;
-varying mat3 vMicroToView;`)
-        .replace("#include <roughnessmap_fragment>", `#include <roughnessmap_fragment>
-// One world unit = 10 mm. Default repeat is every 4 mm.
-vec3 plasticMm = vLocalPos * 10.0;
-float plasticTileMm = uPlasticTileMm;
-vec3 plasticP = plasticMm / plasticTileMm;
-vec3 plasticW = pow(abs(normalize(vMicroNormal)), vec3(4.0));
-plasticW /= max(plasticW.x + plasticW.y + plasticW.z, 0.00001);
-vec3 grainX = plasticGrainSample(plasticP.zy);
-vec3 grainY = plasticGrainSample(plasticP.xz);
-vec3 grainZ = plasticGrainSample(plasticP.xy);
-float plasticFootprint = max(length(dFdx(plasticMm)), length(dFdy(plasticMm))) * (4.0 / plasticTileMm);
-// Fade unresolved microdetail before it can sparkle on a phone screen.
-float plasticFade = 1.0 - smoothstep(0.035, 0.110, plasticFootprint);
-float plasticVariation = plasticW.x * grainX.b + plasticW.y * grainY.b + plasticW.z * grainZ.b;
-roughnessFactor = clamp(roughnessFactor + plasticVariation * uPlasticDetail.x, 0.05, 1.0);`)
-        .replace("#include <normal_fragment_maps>", `#include <normal_fragment_maps>
-float plasticTexelScale = 4.0;
-vec3 plasticGradient =
-  plasticW.x * vec3(0.0, grainX.g, grainX.r) +
-  plasticW.y * vec3(grainY.r, 0.0, grainY.g) +
-  plasticW.z * vec3(grainZ.r, grainZ.g, 0.0);
-plasticGradient *= plasticTexelScale * uPlasticDetail.y * plasticFade * (1.0 - 0.65 * legendMask);
-vec3 plasticGradientView = vMicroToView * plasticGradient;
-plasticGradientView -= normal * dot(normal, plasticGradientView);
-normal = normalize(normal - plasticGradientView);`);
-    }
-
   };
 
   return mat;
@@ -363,14 +275,13 @@ export function createInspectKeycapMaterial(
   lightMap: THREE.Texture,
   aoMap: THREE.Texture,
   lightMapScale: number,
-  grainTexture: THREE.Texture | null = null,
   inspectAO: THREE.Texture | null = null
 ): { material: THREE.MeshPhysicalMaterial; realtime: { value: number } } {
-  const mat = createCyclesMatchedKeycapMaterial(legendAtlas, lightMap, aoMap, lightMapScale, grainTexture);
+  const mat = createCyclesMatchedKeycapMaterial(legendAtlas, lightMap, aoMap, lightMapScale);
   const realtime = { value: 0 };
   const baseCompile = mat.onBeforeCompile;
   mat.side = THREE.FrontSide;
-  mat.customProgramCacheKey = () => (grainTexture ? "keycap-inspect-grain-v2" : "keycap-inspect-plain-v2");
+  mat.customProgramCacheKey = () => ("keycap-inspect-plain-v2");
   const white = new THREE.DataTexture(new Uint8Array([255, 255, 255, 255]), 1, 1);
   white.needsUpdate = true;
 
