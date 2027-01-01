@@ -126,15 +126,21 @@ export function buildPacked104(): { keys: KeyDef[]; tileH: number } {
   const original = [...row0, ...row1, ...row2, ...row3, ...row4, ...row5];
   const cols = 13;
   const rows = 8;
+  const formatLabel = (t?: string) => {
+    if (!t) return "";
+    if (t === "Backspace") return "BKSP";
+    if (t === "Caps Lock") return "CAPS";
+    return t.length > 1 ? t.toUpperCase() : t;
+  };
   const keys: KeyDef[] = original.map((r, i) => ({
     meshName: "DSA_1u",
     x: ((i % cols) + 0.5) * PITCH,
     z: (Math.floor(i / cols) + 0.5) * PITCH,
     w: 1,
     d: 1,
-    dark: 1, // All keycaps: charcoal satin with white legends
-    top: r.top || "Space",
-    sub: r.sub,
+    dark: 1, // All keycaps: matte charcoal with subtle light legends
+    top: formatLabel(r.top || "Space"),
+    sub: r.sub ? formatLabel(r.sub) : undefined,
     align: "c",
     period: cols * PITCH,
   }));

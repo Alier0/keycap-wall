@@ -92,7 +92,7 @@ export function createLegendAtlas(keys: KeyDef[], maxAniso: number, maxTextureSi
   const ctx = c.getContext("2d")!;
   ctx.clearRect(0, 0, c.width, c.height);
 
-  const fontStack = '"Inter", "SF Pro Display", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+  const fontStack = '"Montserrat", "Avenir Next", "SF Pro Rounded", "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
 
   for (let i = 0; i < keys.length; i++) {
     const k = keys[i];
@@ -114,13 +114,13 @@ export function createLegendAtlas(keys: KeyDef[], maxAniso: number, maxTextureSi
     let lines: Line[];
     if (k.sub) {
       lines = [
-        { text: k.top, size: 30, weight: 600, y: -20, alpha: 1 },
-        { text: k.sub, size: k.sub.length > 2 ? 22 : 28, weight: 500, y: 21, alpha: 0.85 },
+        { text: k.top, size: 25, weight: 600, y: -18, alpha: 0.96 },
+        { text: k.sub, size: k.sub.length > 2 ? 17 : 25, weight: 600, y: 19, alpha: 0.90 },
       ];
     } else {
       const len = k.top.length;
-      const size = len === 1 ? 48 : len <= 3 ? 34 : len <= 5 ? 30 : 25;
-      lines = [{ text: k.top, size, weight: 600, y: 0, alpha: 1 }];
+      const size = len === 1 ? 36 : len <= 3 ? 24 : len <= 5 ? 21 : 18;
+      lines = [{ text: k.top, size, weight: 600, y: 0, alpha: 0.96 }];
     }
 
     // Measure the ink itself and fit the whole legend inside the circular dish.
@@ -152,7 +152,7 @@ export function createLegendAtlas(keys: KeyDef[], maxAniso: number, maxTextureSi
         }
       }
     }
-    const fit = radius > 52 ? 52 / radius : 1;
+    const fit = radius > 42 ? 42 / radius : 1;
     ctx.translate(ox + cell * 0.5, oy + cell * 0.5);
     ctx.scale(scale * fit, scale * fit);
     ctx.translate(-cx, -cy);
@@ -183,12 +183,12 @@ export function createKeycapMaterial(
 ): THREE.MeshPhysicalMaterial {
   const mat = new THREE.MeshPhysicalMaterial({
     color: 0xffffff,
-    roughness: 0.39,
+    roughness: 0.56,
     metalness: 0.0,
-    ior: 1.49,
-    specularIntensity: 0.9,
+    ior: 1.48,
+    specularIntensity: 0.48,
     clearcoat: 0.0,
-    envMapIntensity: 0.70,
+    envMapIntensity: 0.50,
   });
 
   mat.onBeforeCompile = (shader) => {
@@ -277,19 +277,15 @@ computeGrain();
 float isDark = vKeyStyle.x;
 float toneVar = (vKeyStyle.w - 0.5) * 0.014;
 vec3 whitePBT = vec3(0.84, 0.815, 0.765) + toneVar;
-vec3 blackPBT = vec3(0.0125, 0.0125, 0.0135) + toneVar * 0.1;
+vec3 blackPBT = vec3(0.019, 0.020, 0.022) + toneVar * 0.10;
 vec3 basePBT = mix(whitePBT, blackPBT, isDark);
 
-// Map the legend onto the DSA spherical dish by arc length from its center.
-// Azimuthal equidistant coordinates are identical along every direction.
-const float dishSphereR = 1.784;
-const float dishEdgeArc = 0.6279; // 1.784 * asin(0.615 / 1.784)
-vec2 dishPos = vLocalPos.xz;
-float dishR = length(dishPos);
-float dishArc = dishSphereR * asin(clamp(dishR / dishSphereR, 0.0, 1.0));
-vec2 surfacePos = dishR > 0.00001 ? dishPos * (dishArc / dishR) : dishPos;
-vec2 topUV = surfacePos / (2.0 * dishEdgeArc) + 0.5;
-float inTop = vTopMask * (1.0 - smoothstep(dishEdgeArc - 0.008, dishEdgeArc, dishArc));
+// Map the legend cleanly across the shallow cylindrical top face.
+const float topSpan = 1.24;
+vec2 topUV = vLocalPos.xz / topSpan + 0.5;
+float inTop = vTopMask *
+  smoothstep(0.02, 0.08, topUV.x) * smoothstep(0.98, 0.92, topUV.x) *
+  smoothstep(0.02, 0.08, topUV.y) * smoothstep(0.98, 0.92, topUV.y);
 
 float legendMask = 0.0;
 if (inTop > 0.001) {
@@ -297,11 +293,11 @@ if (inTop > 0.001) {
   legendMask = texture2D(uLegendAtlas, atlasUV).a * inTop;
 }
 
-vec3 legendCol = mix(vec3(0.018, 0.018, 0.020), vec3(0.80, 0.79, 0.76), isDark);
+vec3 legendCol = mix(vec3(0.018, 0.018, 0.020), vec3(0.62, 0.63, 0.65), isDark);
 // Barely perceptible color variation in the satin surface
 float speck = 0.0;
 // Long, soft gradient down the walls; gaps between keys remain dark
-float skirtAO = mix(0.14, 1.0, smoothstep(0.0, 0.60, vLocalPos.y));
+float skirtAO = mix(0.42, 1.0, smoothstep(0.0, 0.46, vLocalPos.y));
 diffuseColor.rgb = mix(basePBT, legendCol, legendMask * 0.94) * (1.0 + speck) * skirtAO;`
       )
       .replace(
@@ -310,7 +306,7 @@ diffuseColor.rgb = mix(basePBT, legendCol, legendMask * 0.94) * (1.0 + speck) * 
 roughnessFactor = clamp(roughnessFactor, 0.3, 0.9);
 // Rounded edges / bevels catch a slightly softer sheen
 float bevel = 1.0 - smoothstep(0.55, 0.92, abs(vLocalNorm.y));
-roughnessFactor = mix(roughnessFactor, roughnessFactor * 0.78, bevel * smoothstep(0.20, 0.45, vLocalPos.y));`
+roughnessFactor = mix(roughnessFactor, roughnessFactor * 0.92, bevel * smoothstep(0.45, 0.70, vLocalPos.y));`
       )
       .replace(
         "#include <normal_fragment_maps>",
@@ -320,22 +316,11 @@ roughnessFactor = mix(roughnessFactor, roughnessFactor * 0.78, bevel * smoothste
     shader.fragmentShader = shader.fragmentShader.replace(
       "#include <emissivemap_fragment>",
       `#include <emissivemap_fragment>
-// Soft scattering on lighter plastic and gentle highlights on rounded edges
+// Subtle soft bounce fill on matte plastic; no artificial rim glow
 {
-  vec3 vn = normalize(vLocalNorm);
-  vec3 viewDir = normalize(vViewPosition);
-  float topEdge = smoothstep(0.45, 0.78, vn.y) * (1.0 - smoothstep(0.90, 0.995, vn.y));
   float upper = smoothstep(0.30, 0.72, vLocalPos.y);
-  float litSide = 0.65 + 0.35 * clamp(-vn.x * 0.6 - vn.z * 0.8, -1.0, 1.0);
-  float facing = clamp(dot(normal, viewDir), 0.0, 1.0);
-  float fresnel = pow(1.0 - facing, 2.0);
-
-  vec3 scatter = diffuseColor.rgb * (1.0 - isDark) * (0.025 + 0.040 * upper);
-  vec3 blackFill = vec3(1.0, 0.995, 0.985) * isDark * (1.0 - legendMask) *
-    (0.001 + 0.004 * upper * (1.0 - smoothstep(0.6, 1.0, vn.y)));
-  vec3 edgeTint = mix(vec3(0.95, 0.93, 0.89), vec3(0.30, 0.305, 0.32), isDark);
-  vec3 edgeGlow = edgeTint * (topEdge * mix(0.11, 0.30, isDark) + fresnel * upper * mix(0.02, 0.08, isDark)) * litSide;
-  totalEmissiveRadiance += scatter + blackFill + edgeGlow * (1.0 - legendMask * 0.7);
+  vec3 scatter = diffuseColor.rgb * (1.0 - isDark) * (0.02 + 0.03 * upper);
+  totalEmissiveRadiance += scatter;
 }`
     );
     shader.fragmentShader = shader.fragmentShader.replace(
@@ -347,12 +332,12 @@ roughnessFactor = mix(roughnessFactor, roughnessFactor * 0.78, bevel * smoothste
   vec3 vn2 = normalize(vLocalNorm);
   float wall = 1.0 - smoothstep(0.55, 0.95, vn2.y);
   float softLight = 1.08 - 0.20 * clamp(rel.x * 0.55 + rel.y * 0.85 + 0.5, 0.0, 1.0);
-  float wallLight = mix(0.78, 1.12, clamp(0.5 - vn2.x * 0.35 - vn2.z * 0.45, 0.0, 1.0));
+  float wallLight = mix(0.72, 1.24, clamp(0.5 - vn2.x * 0.45 - vn2.z * 0.50, 0.0, 1.0));
   float gradient = softLight * mix(1.0, wallLight, wall);
   reflectedLight.directDiffuse *= gradient;
   reflectedLight.indirectDiffuse *= gradient;
   // Keep black plastic deep while preserving soft reflections
-  float darkSpec = mix(1.0, 0.48, isDark);
+  float darkSpec = mix(1.0, 0.34, isDark);
   reflectedLight.directSpecular *= darkSpec;
   reflectedLight.indirectSpecular *= darkSpec;
 }`

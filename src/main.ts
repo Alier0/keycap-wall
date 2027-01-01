@@ -31,7 +31,7 @@ renderer.setPixelRatio(pixelRatio);
 renderer.setSize(window.innerWidth, window.innerHeight, false);
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 renderer.toneMapping = THREE.AgXToneMapping;
-renderer.toneMappingExposure = 1.55;
+renderer.toneMappingExposure = 1.25;
 renderer.shadowMap.enabled = true;
 // PCF honors shadow.radius, allowing a wider, softer penumbra
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
@@ -48,23 +48,23 @@ const camera = new THREE.OrthographicCamera(-10, 10, 10, -10, 1, 100);
 camera.up.set(0, 0, -1);
 
 // Studio 3-point lighting rig
-const keyLight = new THREE.DirectionalLight(0xfff8f0, 3.25);
+const keyLight = new THREE.DirectionalLight(0xfffcf8, 2.70);
 keyLight.castShadow = true;
 const shadowRes = isMobile ? 2048 : 4096;
 keyLight.shadow.mapSize.set(shadowRes, shadowRes);
 keyLight.shadow.bias = -0.0004;
-keyLight.shadow.normalBias = 0.035;
-keyLight.shadow.radius = isMobile ? 3.5 : 6.0;
+keyLight.shadow.normalBias = 0.022;
+keyLight.shadow.radius = isMobile ? 4.5 : 6.5;
 keyLight.shadow.camera.near = 4;
 keyLight.shadow.camera.far = 65;
 scene.add(keyLight);
 scene.add(keyLight.target);
 
-const rimLight = new THREE.DirectionalLight(0xe8eeff, 0.48);
+const rimLight = new THREE.DirectionalLight(0xe8eeff, 0.32);
 scene.add(rimLight);
 scene.add(rimLight.target);
 
-const hemiLight = new THREE.HemisphereLight(0xfffaf2, 0x171719, 0.18);
+const hemiLight = new THREE.HemisphereLight(0xfffcf8, 0x141518, 0.30);
 scene.add(hemiLight);
 
 // ANSI 104-key labels on a uniform DSA 1u grid
@@ -76,12 +76,9 @@ const grainTex = createPBTGrainTexture(maxAniso);
 const legendAtlas = createLegendAtlas(keys, maxAniso, renderer.capabilities.maxTextureSize);
 const keycapMaterial = createKeycapMaterial(legendAtlas, grainTex);
 
-// Dark matte anodized studio backplate underneath the wall
-const plateMat = new THREE.MeshStandardMaterial({
-  color: 0x040405,
-  roughness: 0.95,
-  metalness: 0.0,
-  envMapIntensity: 0.15,
+// Near-black non-reflective studio backplate so gaps between keycaps stay deep and crisp
+const plateMat = new THREE.MeshBasicMaterial({
+  color: 0x050506,
 });
 const plateGeo = new THREE.PlaneGeometry(1, 1);
 plateGeo.rotateX(-Math.PI / 2);
@@ -107,7 +104,9 @@ const keyBuckets: (InstBucket | null)[] = new Array(keys.length).fill(null);
 // Camera & interaction state
 let camX = 8.0 * PITCH;
 let camZ = 3.0 * PITCH;
-let viewHeight = isMobile ? 15.0 : 13.5;
+const initAspect = window.innerWidth / Math.max(window.innerHeight, 1);
+const defaultCols = isMobile ? 4.25 : 9.0;
+let viewHeight = Math.max(6.5, Math.min(42.0, (defaultCols * PITCH) / Math.max(initAspect, 0.35)));
 let targetViewHeight = viewHeight;
 let velX = 0;
 let velZ = 0;
@@ -324,7 +323,7 @@ function animate(now: number) {
     const texelSize = (shadowHalf * 2) / shadowRes;
     const sx = Math.round(drawX / texelSize) * texelSize;
     const sz = Math.round(drawZ / texelSize) * texelSize;
-    keyLight.position.set(sx - 11, 27, sz - 13);
+    keyLight.position.set(sx - 17, 21, sz - 16);
     keyLight.target.position.set(sx, 0, sz);
     keyLight.shadow.camera.left = -shadowHalf;
     keyLight.shadow.camera.right = shadowHalf;
