@@ -382,7 +382,7 @@ Promise.all([
     plateMat.map = plateAo;
     plateMat.needsUpdate = true;
 
-    const LIGHTMAP_SCALE = 2.3302;
+    const LIGHTMAP_SCALE = 2.3287;
     const keycapMaterial = createCyclesMatchedKeycapMaterial(
       legendAtlas,
       lightMap,
