@@ -264,7 +264,7 @@ vec3 totalDiffuse = reflectedLight.directDiffuse + reflectedLight.indirectDiffus
   vec3 stripF0 = material.specularColor;
   float stripNdotV = saturate(dot(normal, geometryViewDir));
   vec3 stripFresnel = stripF0 + (vec3(1.0) - stripF0) * pow(1.0 - stripNdotV, 5.0);
-  float stripRadiance = mix(13.5, 10.0, stripRough);
+  float stripRadiance = mix(6.75, 5.0, stripRough);
   vec3 stripReflection = stripFresnel * stripRadiance *
     stripBand * stripSide * stripRim * stripAO * (1.0 - legendMask);
   totalSpecular += stripReflection;
