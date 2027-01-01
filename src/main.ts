@@ -14,13 +14,19 @@ const isMobile =
 
 const renderer = new THREE.WebGLRenderer({
   canvas,
-  antialias: !isMobile,
+  antialias: true,
   alpha: false,
   powerPreference: "high-performance",
 });
-// Mobile starts at 1.5x; the quality governor may lower this if frames are slow.
-const dprCap = isMobile ? 1.5 : 2;
-let pixelRatio = Math.min(window.devicePixelRatio || 1, dprCap);
+// Still image: full native sharpness (iPhone is 3x). While the wall moves,
+// a lower ratio is allowed, but never below 2x on a high-density phone,
+// and never left reduced once motion stops.
+const nativeDpr = () => window.devicePixelRatio || 1;
+const idleDpr = () => Math.min(nativeDpr(), 3);
+const motionFloor = () => Math.min(nativeDpr(), 2);
+const motionDpr = () => Math.min(idleDpr(), Math.max(motionFloor(), isMobile ? 2 : idleDpr()));
+let pixelRatio = idleDpr();
+let highQualityPending = false;
 renderer.setPixelRatio(pixelRatio);
 renderer.setSize(window.innerWidth, window.innerHeight, false);
 renderer.outputColorSpace = THREE.SRGBColorSpace;
@@ -28,7 +34,7 @@ renderer.toneMapping = THREE.AgXToneMapping;
 renderer.toneMappingExposure = 1.55;
 renderer.shadowMap.enabled = true;
 // PCF honors shadow.radius, allowing a wider, softer penumbra
-renderer.shadowMap.type = THREE.PCFShadowMap;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 
 const maxAniso = Math.min(renderer.capabilities.getMaxAnisotropy(), 16);
 
@@ -44,7 +50,7 @@ camera.up.set(0, 0, -1);
 // Studio 3-point lighting rig
 const keyLight = new THREE.DirectionalLight(0xfff8f0, 3.25);
 keyLight.castShadow = true;
-const shadowRes = isMobile ? 1024 : 2048;
+const shadowRes = isMobile ? 2048 : 4096;
 keyLight.shadow.mapSize.set(shadowRes, shadowRes);
 keyLight.shadow.bias = -0.0004;
 keyLight.shadow.normalBias = 0.035;
@@ -67,7 +73,7 @@ const keySeeds = keys.map((_, i) => (((Math.sin(i * 127.1 + 311.7) * 43758.5453)
 
 // Textures & Materials
 const grainTex = createPBTGrainTexture(maxAniso);
-const legendAtlas = createLegendAtlas(keys, maxAniso);
+const legendAtlas = createLegendAtlas(keys, maxAniso, renderer.capabilities.maxTextureSize);
 const keycapMaterial = createKeycapMaterial(legendAtlas, grainTex);
 
 // Dark matte anodized studio backplate underneath the wall
@@ -179,9 +185,11 @@ canvas.addEventListener("pointercancel", onPointerUp);
 canvas.addEventListener("wheel", onWheel, { passive: false });
 
 window.addEventListener("resize", () => {
-  pixelRatio = Math.min(window.devicePixelRatio || 1, dprCap, pixelRatio);
+  const movingNow = pointers.size > 0 || velX !== 0 || velZ !== 0 || viewHeight !== targetViewHeight;
+  pixelRatio = movingNow ? Math.max(motionFloor(), Math.min(pixelRatio, motionDpr())) : idleDpr();
   renderer.setPixelRatio(pixelRatio);
   renderer.setSize(window.innerWidth, window.innerHeight, false);
+  lastCamX = NaN;
   requestRender();
 });
 
@@ -203,7 +211,7 @@ function requestRender() {
 }
 
 function setPixelRatio(next: number) {
-  const clamped = Math.max(1, Math.min(next, window.devicePixelRatio || 1, dprCap));
+  const clamped = Math.max(motionFloor(), Math.min(next, idleDpr()));
   if (Math.abs(clamped - pixelRatio) < 0.01) return;
   pixelRatio = clamped;
   renderer.setPixelRatio(pixelRatio);
@@ -213,17 +221,19 @@ function setPixelRatio(next: number) {
 
 function governQuality(frameMs: number, moving: boolean) {
   if (!moving || frameMs <= 0) return;
-  if (frameMs > 22) {
+  // Less aggressive: only sustained slow frames lower the motion resolution,
+  // and never below 2x on a high-density screen.
+  if (frameMs > 28) {
     slowFrames++;
     fastFrames = 0;
-    if (slowFrames >= 8 && pixelRatio > 1.01) {
+    if (slowFrames >= 18 && pixelRatio > motionFloor() + 0.01) {
       setPixelRatio(pixelRatio - 0.25);
       slowFrames = 0;
     }
-  } else if (frameMs < 14) {
+  } else if (frameMs < 16) {
     fastFrames++;
     slowFrames = 0;
-    if (fastFrames >= 90 && pixelRatio < Math.min(window.devicePixelRatio || 1, dprCap) - 0.01) {
+    if (fastFrames >= 90 && pixelRatio < motionDpr() - 0.01) {
       setPixelRatio(pixelRatio + 0.25);
       fastFrames = 0;
     }
@@ -266,9 +276,33 @@ function animate(now: number) {
   const halfH = viewHeight * 0.5;
   const halfW = halfH * aspect;
 
+  const moving =
+    pointers.size > 0 ||
+    velX !== 0 ||
+    velZ !== 0 ||
+    viewHeight !== targetViewHeight;
+
+  // Two-tier resolution: lower while moving, full native resolution once still.
+  if (moving) {
+    if (pixelRatio > motionDpr() + 0.01) setPixelRatio(motionDpr());
+    highQualityPending = true;
+  } else if (highQualityPending || Math.abs(pixelRatio - idleDpr()) > 0.01) {
+    setPixelRatio(idleDpr());
+    highQualityPending = false;
+  }
+
+  // When still, snap the camera to whole device pixels so legends do not crawl.
+  let drawX = camX;
+  let drawZ = camZ;
+  if (!moving) {
+    const worldPerPx = viewHeight / Math.max(renderer.domElement.height, 1);
+    drawX = Math.round(camX / worldPerPx) * worldPerPx;
+    drawZ = Math.round(camZ / worldPerPx) * worldPerPx;
+  }
+
   const changed =
-    camX !== lastCamX ||
-    camZ !== lastCamZ ||
+    drawX !== lastCamX ||
+    drawZ !== lastCamZ ||
     viewHeight !== lastViewH ||
     halfW !== lastHalfW ||
     halfH !== lastHalfH;
@@ -278,17 +312,17 @@ function animate(now: number) {
     camera.right = halfW;
     camera.top = halfH;
     camera.bottom = -halfH;
-    camera.position.set(camX, 36, camZ);
-    camera.lookAt(camX, 0, camZ);
+    camera.position.set(drawX, 36, drawZ);
+    camera.lookAt(drawX, 0, drawZ);
     camera.updateProjectionMatrix();
 
     plateMesh.scale.set(halfW * 3 + 8, 1, halfH * 3 + 8);
-    plateMesh.position.set(camX, -0.02, camZ);
+    plateMesh.position.set(drawX, -0.02, drawZ);
 
     const shadowHalf = Math.max(halfW, halfH) * 1.15 + 3;
     const texelSize = (shadowHalf * 2) / shadowRes;
-    const sx = Math.round(camX / texelSize) * texelSize;
-    const sz = Math.round(camZ / texelSize) * texelSize;
+    const sx = Math.round(drawX / texelSize) * texelSize;
+    const sz = Math.round(drawZ / texelSize) * texelSize;
     keyLight.position.set(sx - 11, 27, sz - 13);
     keyLight.target.position.set(sx, 0, sz);
     keyLight.shadow.camera.left = -shadowHalf;
@@ -297,27 +331,27 @@ function animate(now: number) {
     keyLight.shadow.camera.bottom = -shadowHalf;
     keyLight.shadow.camera.updateProjectionMatrix();
 
-    rimLight.position.set(camX + 16, 13, camZ + 14);
-    rimLight.target.position.set(camX, 0, camZ);
+    rimLight.position.set(drawX + 16, 13, drawZ + 14);
+    rimLight.target.position.set(drawX, 0, drawZ);
 
     for (const b of bucketsByName.values()) b.count = 0;
 
-    const minTz = Math.floor((camZ - halfH - 3.0) / tileH) - 1;
-    const maxTz = Math.ceil((camZ + halfH + 3.0) / tileH) + 1;
+    const minTz = Math.floor((drawZ - halfH - 3.0) / tileH) - 1;
+    const maxTz = Math.ceil((drawZ + halfH + 3.0) / tileH) + 1;
 
     for (let tz = minTz; tz <= maxTz; tz++) {
       const baseZ = tz * tileH;
       for (let i = 0; i < keys.length; i++) {
         const k = keys[i];
         const wz = baseZ + k.z;
-        if (Math.abs(wz - camZ) > halfH + k.d * PITCH * 0.65) continue;
+        if (Math.abs(wz - drawZ) > halfH + k.d * PITCH * 0.65) continue;
         const b = keyBuckets[i];
         if (!b) continue;
-        const minKx = Math.floor((camX - halfW - 3.0 - k.x) / k.period) - 1;
-        const maxKx = Math.ceil((camX + halfW + 3.0 - k.x) / k.period) + 1;
+        const minKx = Math.floor((drawX - halfW - 3.0 - k.x) / k.period) - 1;
+        const maxKx = Math.ceil((drawX + halfW + 3.0 - k.x) / k.period) + 1;
         for (let kx = minKx; kx <= maxKx; kx++) {
           const wx = k.x + kx * k.period;
-          if (Math.abs(wx - camX) > halfW + k.w * PITCH * 0.65) continue;
+          if (Math.abs(wx - drawX) > halfW + k.w * PITCH * 0.65) continue;
           if (b.count >= b.max) continue;
           const idx = b.count++;
           dummyMat.makeTranslation(wx, 0, wz);
@@ -343,19 +377,13 @@ function animate(now: number) {
       }
     }
 
-    lastCamX = camX;
-    lastCamZ = camZ;
+    lastCamX = drawX;
+    lastCamZ = drawZ;
     lastViewH = viewHeight;
     lastHalfW = halfW;
     lastHalfH = halfH;
     renderer.render(scene, camera);
   }
-
-  const moving =
-    pointers.size > 0 ||
-    velX !== 0 ||
-    velZ !== 0 ||
-    viewHeight !== targetViewHeight;
 
   governQuality(frameMs, moving);
 

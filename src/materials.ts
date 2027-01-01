@@ -79,11 +79,13 @@ export function createPBTGrainTexture(maxAniso: number): THREE.DataTexture {
   return tex;
 }
 
-// 2048x1024 Double-Shot Legend Atlas (16x8 grid, 128x128 per key)
-export function createLegendAtlas(keys: KeyDef[], maxAniso: number): THREE.CanvasTexture {
+// Double-shot legend atlas, 16x8 grid. Cells are 512px when the GPU allows an
+// 8192px texture, otherwise 256px, so letters stay crisp when magnified.
+export function createLegendAtlas(keys: KeyDef[], maxAniso: number, maxTextureSize = 4096): THREE.CanvasTexture {
   const cols = 16;
   const rows = 8;
-  const cell = 128;
+  const cell = maxTextureSize >= 8192 ? 512 : 256;
+  const scale = cell / 128;
   const c = document.createElement("canvas");
   c.width = cols * cell;
   c.height = rows * cell;
@@ -112,7 +114,7 @@ export function createLegendAtlas(keys: KeyDef[], maxAniso: number): THREE.Canva
     const aspectY = Math.min(1, k.w / k.d);
 
     ctx.translate(ox + cell * 0.5, oy + cell * 0.5);
-    ctx.scale(aspectX, aspectY);
+    ctx.scale(aspectX * scale, aspectY * scale);
 
     if (k.align === "c") {
       ctx.textAlign = "center";
@@ -121,7 +123,7 @@ export function createLegendAtlas(keys: KeyDef[], maxAniso: number): THREE.Canva
       ctx.font = `600 ${fs}px ${fontStack}`;
       ctx.fillText(k.top, 0, 1);
     } else {
-      const padX = (-cell * 0.34) / aspectX;
+      const padX = (-128 * 0.34) / aspectX;
       ctx.textAlign = "left";
       if (k.sub) {
         ctx.font = `600 28px ${fontStack}`;
@@ -266,7 +268,7 @@ if (inTop > 0.001) {
 
 vec3 legendCol = mix(vec3(0.018, 0.018, 0.020), vec3(0.80, 0.79, 0.76), isDark);
 // Barely perceptible color variation in the satin surface
-float speck = (gGrainH - 0.5) * mix(0.035, 0.06, isDark) * gGrainFade;
+float speck = 0.0;
 // Long, soft gradient down the walls; gaps between keys remain dark
 float skirtAO = mix(0.14, 1.0, smoothstep(0.0, 0.60, vLocalPos.y));
 diffuseColor.rgb = mix(basePBT, legendCol, legendMask * 0.94) * (1.0 + speck) * skirtAO;`
@@ -274,7 +276,7 @@ diffuseColor.rgb = mix(basePBT, legendCol, legendMask * 0.94) * (1.0 + speck) * 
       .replace(
         "#include <roughnessmap_fragment>",
         `float roughnessFactor = roughness;
-roughnessFactor = clamp(roughnessFactor + (gGrainR - 0.5) * 0.035 * gGrainFade, 0.3, 0.9);
+roughnessFactor = clamp(roughnessFactor, 0.3, 0.9);
 // Rounded edges / bevels catch a slightly softer sheen
 float bevel = 1.0 - smoothstep(0.55, 0.92, abs(vLocalNorm.y));
 roughnessFactor = mix(roughnessFactor, roughnessFactor * 0.78, bevel * smoothstep(0.20, 0.45, vLocalPos.y));`
@@ -282,7 +284,7 @@ roughnessFactor = mix(roughnessFactor, roughnessFactor * 0.78, bevel * smoothste
       .replace(
         "#include <normal_fragment_maps>",
         `#include <normal_fragment_maps>
-normal = perturbByHeight(-vViewPosition, normal, gGrainH, 0.003 * gGrainFade);`
+// Grain bump removed: the satin surface stays smooth and does not shimmer.`
       );
     shader.fragmentShader = shader.fragmentShader.replace(
       "#include <emissivemap_fragment>",
