@@ -92,29 +92,6 @@ export function createLegendAtlas(keys: KeyDef[], maxAniso: number, maxTextureSi
   return tex;
 }
 
-export type PlasticVariantId = "abs" | "middle" | "pbt";
-
-export interface PlasticVariant {
-  id: PlasticVariantId;
-  label: string;
-  roughness: number;
-  ior: number;
-  specularIntensity: number;
-  roughnessVariation: number;
-  microNormal: number;
-}
-
-// Dielectric injection-molded plastics. F0 = ((ior - 1) / (ior + 1))².
-export const PLASTIC_VARIANTS: PlasticVariant[] = [
-  { id: "abs", label: "ABS сатин", roughness: 0.38, ior: 1.54, specularIntensity: 1.0,
-    roughnessVariation: 0.020, microNormal: 0.018 },
-  { id: "middle", label: "Полуматовый", roughness: 0.47, ior: 1.55, specularIntensity: 1.0,
-    roughnessVariation: 0.028, microNormal: 0.028 },
-  { id: "pbt", label: "PBT матовый", roughness: 0.59, ior: 1.57, specularIntensity: 1.0,
-    roughnessVariation: 0.036, microNormal: 0.042 },
-];
-export const DEFAULT_PLASTIC_VARIANT: PlasticVariantId = "middle";
-
 export function loadPlasticGrainTexture(url: string, maxAniso: number): Promise<THREE.Texture> {
   return new THREE.TextureLoader().loadAsync(url).then((tex) => {
     tex.colorSpace = THREE.NoColorSpace;
@@ -130,18 +107,7 @@ export function loadPlasticGrainTexture(url: string, maxAniso: number): Promise<
   });
 }
 
-export function applyPlasticVariant(mat: THREE.MeshPhysicalMaterial, variant: PlasticVariant): void {
-  mat.roughness = variant.roughness;
-  mat.ior = variant.ior;
-  mat.metalness = 0;
-  mat.specularIntensity = variant.specularIntensity;
-  mat.specularColor.set(0xffffff);
-  const detail = mat.userData.plasticDetail as { value: THREE.Vector2 } | undefined;
-  if (detail) detail.value.set(variant.roughnessVariation, variant.microNormal);
-  mat.userData.plasticVariant = variant.id;
-}
-
-// Physically-based black satin PBT material driven by Cycles-baked diffuse lightmap,
+// Physically-based black matte PBT material driven by Cycles-baked diffuse lightmap,
 // neighbor-occluded Cycles AO map, and matching Cycles studio HDRI PMREM.
 // No fake emissive rim hacks or artificial wall gradients.
 export function createCyclesMatchedKeycapMaterial(
@@ -156,9 +122,9 @@ export function createCyclesMatchedKeycapMaterial(
 
   const mat = new THREE.MeshPhysicalMaterial({
     color: 0xffffff,
-    roughness: 0.47,
+    roughness: 0.59,
     metalness: 0.0,
-    ior: 1.55,
+    ior: 1.57,
     specularIntensity: 1.0,
     clearcoat: 0.0,
     envMapIntensity: 1.0,
@@ -170,9 +136,9 @@ export function createCyclesMatchedKeycapMaterial(
     aoMapIntensity: 1.0,
   });
 
-  const detailUniform = { value: new THREE.Vector2() };
-  mat.userData.plasticDetail = detailUniform;
-  applyPlasticVariant(mat, PLASTIC_VARIANTS.find((v) => v.id === DEFAULT_PLASTIC_VARIANT)!);
+  // Roughness variation and micro-normal strength of matte PBT.
+  const detailUniform = { value: new THREE.Vector2(0.036, 0.042) };
+  mat.specularColor.set(0xffffff);
   mat.customProgramCacheKey = () => grainTexture ? "keycap-plastic-grain-strip-v1" : "keycap-plastic-plain-strip-v1";
 
   mat.onBeforeCompile = (shader) => {

@@ -4,7 +4,6 @@ import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { RGBELoader } from "three/examples/jsm/loaders/RGBELoader.js";
 import { buildPacked104, PITCH } from "../layout";
 import { createCyclesMatchedKeycapMaterial, createLegendAtlas, loadPlasticGrainTexture } from "./materials";
-import { mountPlasticSwitcher } from "./plastic-switcher";
 import plasticGrainUrl from "./plastic-grain.webp?url";
 
 const canvas = document.getElementById("wall") as HTMLCanvasElement;
@@ -396,11 +395,6 @@ Promise.all([
       LIGHTMAP_SCALE,
       plasticGrain
     );
-
-    mountPlasticSwitcher(keycapMaterial, () => {
-      lastCamX = NaN;
-      requestRender();
-    });
 
     const MAX_INST = 4096;
     gltf.scene.traverse((obj) => {
