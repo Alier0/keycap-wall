@@ -33,10 +33,7 @@ const k = (
   d = 1
 ): RowKey => ({ meshName, w, d, dark, top, sub, align });
 
-// Full ANSI 104 set, packed tightly: no gaps between the F-row and the main block,
-// and none between the alpha block, nav cluster and numpad. Rows that share a tall
-// numpad key (+ / Enter) are kept the same length by moving a few keys, so every
-// row repeats seamlessly with only the normal tiny keycap spacing.
+// Full ANSI 104 label set, arranged as a uniform grid of DSA 1u keycaps.
 export function buildPacked104(): { keys: KeyDef[]; tileH: number } {
   const f = ["F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12"];
   const row0: RowKey[] = [
@@ -125,34 +122,22 @@ export function buildPacked104(): { keys: KeyDef[]; tileH: number } {
     k("R4_2u", 2, 0, "0", "Ins"),
   ];
 
-  const keys: KeyDef[] = [];
-  const placeRow = (row: RowKey[], rowIndex: number, periodU: number) => {
-    let cursor = 0;
-    for (const r of row) {
-      keys.push({
-        meshName: r.meshName,
-        x: (cursor + r.w * 0.5) * PITCH,
-        z: (rowIndex + r.d * 0.5) * PITCH,
-        w: r.w,
-        d: r.d,
-        dark: 1, // All keycaps: charcoal satin with white legends
-        top: r.top,
-        sub: r.sub,
-        align: r.align,
-        period: periodU * PITCH,
-      });
-      cursor += r.w;
-    }
-    return cursor;
-  };
+  // Uniform 13 x 8 grid. Keep the original 104 labels and their order.
+  const original = [...row0, ...row1, ...row2, ...row3, ...row4, ...row5];
+  const cols = 13;
+  const rows = 8;
+  const keys: KeyDef[] = original.map((r, i) => ({
+    meshName: "DSA_1u",
+    x: ((i % cols) + 0.5) * PITCH,
+    z: (Math.floor(i / cols) + 0.5) * PITCH,
+    w: 1,
+    d: 1,
+    dark: 1, // All keycaps: charcoal satin with white legends
+    top: r.top || "Space",
+    sub: r.sub,
+    align: "c",
+    period: cols * PITCH,
+  }));
 
-  const w0 = placeRow(row0, 0, 16);
-  const w1 = placeRow(row1, 1, 22);
-  const w2 = placeRow(row2, 2, 20.5);
-  const w3 = placeRow(row3, 3, 20.5);
-  const w4 = placeRow(row4, 4, 21);
-  const w5 = placeRow(row5, 5, 21);
-  console.info("row widths (u):", w0, w1, w2, w3, w4, w5, "keys:", keys.length);
-
-  return { keys, tileH: 6 * PITCH };
+  return { keys, tileH: rows * PITCH };
 }

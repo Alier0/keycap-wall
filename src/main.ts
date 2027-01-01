@@ -67,7 +67,7 @@ scene.add(rimLight.target);
 const hemiLight = new THREE.HemisphereLight(0xfffaf2, 0x171719, 0.18);
 scene.add(hemiLight);
 
-// ANSI 104-key Cherry layout
+// ANSI 104-key labels on a uniform DSA 1u grid
 const { keys, tileH } = buildPacked104();
 const keySeeds = keys.map((_, i) => (((Math.sin(i * 127.1 + 311.7) * 43758.5453) % 1) + 1) % 1);
 
@@ -372,9 +372,11 @@ function animate(now: number) {
     for (const b of bucketsByName.values()) {
       b.mesh.count = b.count;
       if (b.count > 0) {
-        b.mesh.instanceMatrix.needsUpdate = true;
-        b.styleAttr.needsUpdate = true;
-        b.sizeAttr.needsUpdate = true;
+        for (const attr of [b.mesh.instanceMatrix, b.styleAttr, b.sizeAttr]) {
+          attr.clearUpdateRanges();
+          attr.addUpdateRange(0, b.count * attr.itemSize);
+          attr.needsUpdate = true;
+        }
       }
     }
 
@@ -395,17 +397,17 @@ function animate(now: number) {
   }
 }
 
-// Load leveled 16-mesh Cherry MX GLB
-statusEl.textContent = "Загрузка 3D-кейкапов Cherry MX…";
+// Load DSA 1u LOD
+statusEl.textContent = "Загрузка 3D-кейкапов DSA…";
 statusEl.hidden = false;
 
 const loader = new GLTFLoader();
-const modelUrl = `${import.meta.env.BASE_URL}models/cherry-ansi.glb`;
+const modelUrl = `${import.meta.env.BASE_URL}models/dsa-1u-lod.glb`;
 
 loader.load(
   modelUrl,
   (gltf) => {
-    const MAX_INST = 1400;
+    const MAX_INST = 4096;
     gltf.scene.traverse((obj) => {
       if (!(obj instanceof THREE.Mesh)) return;
       const geo = (obj.geometry as THREE.BufferGeometry).clone();

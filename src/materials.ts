@@ -1,5 +1,5 @@
 import * as THREE from "three";
-import { KeyDef, PITCH } from "./layout";
+import { KeyDef } from "./layout";
 
 // Seamless, faint satin grain: smooth fine noise stored as height in R,
 // packed with a roughness variation in G. Sampled triplanar in the keycap shader
@@ -110,32 +110,56 @@ export function createLegendAtlas(keys: KeyDef[], maxAniso: number, maxTextureSi
     ctx.fillStyle = "#ffffff";
     ctx.textBaseline = "middle";
 
-    const aspectX = Math.min(1, k.d / k.w);
-    const aspectY = Math.min(1, k.w / k.d);
-
-    ctx.translate(ox + cell * 0.5, oy + cell * 0.5);
-    ctx.scale(aspectX * scale, aspectY * scale);
-
-    if (k.align === "c") {
-      ctx.textAlign = "center";
-      const len = k.top.length;
-      const fs = len === 1 ? 44 : len <= 3 ? 28 : len <= 5 ? 24 : 21;
-      ctx.font = `600 ${fs}px ${fontStack}`;
-      ctx.fillText(k.top, 0, 1);
+    type Line = { text: string; size: number; weight: number; y: number; alpha: number };
+    let lines: Line[];
+    if (k.sub) {
+      lines = [
+        { text: k.top, size: 30, weight: 600, y: -20, alpha: 1 },
+        { text: k.sub, size: k.sub.length > 2 ? 22 : 28, weight: 500, y: 21, alpha: 0.85 },
+      ];
     } else {
-      const padX = (-128 * 0.34) / aspectX;
-      ctx.textAlign = "left";
-      if (k.sub) {
-        ctx.font = `600 28px ${fontStack}`;
-        ctx.fillText(k.top, padX, -20);
-        const subFs = k.sub.length > 2 ? 17 : 26;
-        ctx.font = `500 ${subFs}px ${fontStack}`;
-        ctx.fillStyle = "rgba(255,255,255,0.85)";
-        ctx.fillText(k.sub, padX, 22);
-      } else {
-        ctx.font = `600 38px ${fontStack}`;
-        ctx.fillText(k.top, padX, -14);
+      const len = k.top.length;
+      const size = len === 1 ? 48 : len <= 3 ? 34 : len <= 5 ? 30 : 25;
+      lines = [{ text: k.top, size, weight: 600, y: 0, alpha: 1 }];
+    }
+
+    // Measure the ink itself and fit the whole legend inside the circular dish.
+    // Both axes use the same scale, so the glyphs are never stretched.
+    ctx.textAlign = "center";
+    const measured = lines.map((line) => {
+      const font = (px: number) => `${line.weight} ${px}px ${fontStack}`;
+      ctx.font = font(line.size);
+      const m = ctx.measureText(line.text);
+      return {
+        ...line,
+        left: -m.actualBoundingBoxLeft,
+        right: m.actualBoundingBoxRight,
+        top: line.y - m.actualBoundingBoxAscent,
+        bottom: line.y + m.actualBoundingBoxDescent,
+      };
+    });
+    const left = Math.min(...measured.map((m) => m.left));
+    const right = Math.max(...measured.map((m) => m.right));
+    const top = Math.min(...measured.map((m) => m.top));
+    const bottom = Math.max(...measured.map((m) => m.bottom));
+    const cx = (left + right) * 0.5;
+    const cy = (top + bottom) * 0.5;
+    let radius = 0;
+    for (const m of measured) {
+      for (const x of [m.left, m.right]) {
+        for (const y of [m.top, m.bottom]) {
+          radius = Math.max(radius, Math.hypot(x - cx, y - cy));
+        }
       }
+    }
+    const fit = radius > 52 ? 52 / radius : 1;
+    ctx.translate(ox + cell * 0.5, oy + cell * 0.5);
+    ctx.scale(scale * fit, scale * fit);
+    ctx.translate(-cx, -cy);
+    for (const line of lines) {
+      ctx.font = `${line.weight} ${line.size}px ${fontStack}`;
+      ctx.fillStyle = `rgba(255,255,255,${line.alpha})`;
+      ctx.fillText(line.text, 0, line.y);
     }
     ctx.restore();
   }
@@ -175,8 +199,10 @@ export function createKeycapMaterial(
       .replace(
         "#include <common>",
         `#include <common>
+attribute float _topmask;
 attribute vec4 aKeyStyle;
 attribute vec2 aKeySize;
+varying float vTopMask;
 varying vec4 vKeyStyle;
 varying vec2 vKeySize;
 varying vec3 vLocalPos;
@@ -185,6 +211,7 @@ varying vec3 vLocalNorm;`
       .replace(
         "#include <begin_vertex>",
         `#include <begin_vertex>
+vTopMask = _topmask;
 vKeyStyle = aKeyStyle;
 vKeySize = aKeySize;
 vLocalPos = position;
@@ -197,6 +224,7 @@ vLocalNorm = normalize(normal);`
         `#include <common>
 uniform sampler2D uLegendAtlas;
 uniform sampler2D uGrain;
+varying float vTopMask;
 varying vec4 vKeyStyle;
 varying vec2 vKeySize;
 varying vec3 vLocalPos;
@@ -252,13 +280,16 @@ vec3 whitePBT = vec3(0.84, 0.815, 0.765) + toneVar;
 vec3 blackPBT = vec3(0.0125, 0.0125, 0.0135) + toneVar * 0.1;
 vec3 basePBT = mix(whitePBT, blackPBT, isDark);
 
-float topW = max(vKeySize.x - 0.44, 0.6);
-float topD = max(vKeySize.y - 0.52, 0.6);
-vec2 topUV = vec2(vLocalPos.x / topW + 0.5, (vLocalPos.z + 0.02) / topD + 0.5);
-float inTop =
-  smoothstep(0.02, 0.08, topUV.x) * smoothstep(0.98, 0.92, topUV.x) *
-  smoothstep(0.02, 0.08, topUV.y) * smoothstep(0.98, 0.92, topUV.y) *
-  smoothstep(0.72, 0.86, vLocalNorm.y);
+// Map the legend onto the DSA spherical dish by arc length from its center.
+// Azimuthal equidistant coordinates are identical along every direction.
+const float dishSphereR = 1.784;
+const float dishEdgeArc = 0.6279; // 1.784 * asin(0.615 / 1.784)
+vec2 dishPos = vLocalPos.xz;
+float dishR = length(dishPos);
+float dishArc = dishSphereR * asin(clamp(dishR / dishSphereR, 0.0, 1.0));
+vec2 surfacePos = dishR > 0.00001 ? dishPos * (dishArc / dishR) : dishPos;
+vec2 topUV = surfacePos / (2.0 * dishEdgeArc) + 0.5;
+float inTop = vTopMask * (1.0 - smoothstep(dishEdgeArc - 0.008, dishEdgeArc, dishArc));
 
 float legendMask = 0.0;
 if (inTop > 0.001) {
