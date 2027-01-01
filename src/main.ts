@@ -2,10 +2,6 @@ import "./style.css";
 import * as THREE from "three";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { buildPacked104, PITCH } from "./layout";
-import { EffectComposer } from "three/examples/jsm/postprocessing/EffectComposer.js";
-import { RenderPass } from "three/examples/jsm/postprocessing/RenderPass.js";
-import { GTAOPass } from "three/examples/jsm/postprocessing/GTAOPass.js";
-import { OutputPass } from "three/examples/jsm/postprocessing/OutputPass.js";
 import { createStudioEnvironment } from "./studio";
 import { createKeycapMaterial, createLegendAtlas, createPBTGrainTexture } from "./materials";
 
@@ -18,11 +14,14 @@ const isMobile =
 
 const renderer = new THREE.WebGLRenderer({
   canvas,
-  antialias: true,
+  antialias: !isMobile,
   alpha: false,
   powerPreference: "high-performance",
 });
-renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, isMobile ? 1.75 : 2));
+// Mobile starts at 1.5x; the quality governor may lower this if frames are slow.
+const dprCap = isMobile ? 1.5 : 2;
+let pixelRatio = Math.min(window.devicePixelRatio || 1, dprCap);
+renderer.setPixelRatio(pixelRatio);
 renderer.setSize(window.innerWidth, window.innerHeight, false);
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 renderer.toneMapping = THREE.AgXToneMapping;
@@ -123,6 +122,7 @@ const onPointerDown = (e: PointerEvent) => {
     const pts = Array.from(pointers.values());
     lastPinchDist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
   }
+  requestRender();
 };
 
 const onPointerMove = (e: PointerEvent) => {
@@ -153,12 +153,14 @@ const onPointerMove = (e: PointerEvent) => {
   }
 
   pointers.set(e.pointerId, cur);
+  requestRender();
 };
 
 const onPointerUp = (e: PointerEvent) => {
   pointers.delete(e.pointerId);
   if (pointers.size < 2) lastPinchDist = 0;
   if (pointers.size === 0) canvas.classList.remove("dragging");
+  requestRender();
 };
 
 const onWheel = (e: WheelEvent) => {
@@ -167,6 +169,7 @@ const onWheel = (e: WheelEvent) => {
     MIN_VIEW_H,
     Math.min(MAX_VIEW_H, targetViewHeight * Math.exp(e.deltaY * 0.0011))
   );
+  requestRender();
 };
 
 canvas.addEventListener("pointerdown", onPointerDown);
@@ -176,74 +179,101 @@ canvas.addEventListener("pointercancel", onPointerUp);
 canvas.addEventListener("wheel", onWheel, { passive: false });
 
 window.addEventListener("resize", () => {
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, isMobile ? 1.75 : 2));
+  pixelRatio = Math.min(window.devicePixelRatio || 1, dprCap, pixelRatio);
+  renderer.setPixelRatio(pixelRatio);
   renderer.setSize(window.innerWidth, window.innerHeight, false);
+  requestRender();
 });
 
 const dummyMat = new THREE.Matrix4();
 
-// GTAO: screen-space ambient occlusion deepens the gaps between keys.
-// Half-resolution on phones to stay smooth; disabled with ?ao=0 for debugging.
-let composer: EffectComposer | null = null;
-const aoEnabled = new URLSearchParams(location.search).get("ao") !== "0";
-if (aoEnabled) {
-  const size = renderer.getDrawingBufferSize(new THREE.Vector2());
-  const rt = new THREE.WebGLRenderTarget(size.x, size.y, {
-    type: THREE.HalfFloatType,
-    samples: isMobile ? 2 : 4,
-  });
-  composer = new EffectComposer(renderer, rt);
-  composer.addPass(new RenderPass(scene, camera));
-  const gtao = new GTAOPass(scene, camera, size.x, size.y);
-  const aoScale = isMobile ? 0.5 : 0.75;
-  gtao.setSize(Math.max(1, Math.floor(size.x * aoScale)), Math.max(1, Math.floor(size.y * aoScale)));
-  gtao.updateGtaoMaterial({
-    radius: 0.55,
-    distanceExponent: 1.4,
-    thickness: 1.0,
-    scale: 1.1,
-    samples: isMobile ? 12 : 16,
-    screenSpaceRadius: false,
-  });
-  gtao.updatePdMaterial({ lumaPhi: 10, depthPhi: 3, normalPhi: 2, radius: isMobile ? 6 : 8, rings: 3, samples: 16 });
-  gtao.pdRenderTarget.texture.minFilter = THREE.LinearFilter;
-  gtao.pdRenderTarget.texture.magFilter = THREE.LinearFilter;
-  gtao.blendIntensity = 0.85;
-  composer.addPass(gtao);
-  composer.addPass(new OutputPass());
+// Render on demand: the loop runs only while the wall is moving, zooming,
+// or settling after a drag. When idle, no frames are drawn.
+let loopRunning = false;
+let loaded = false;
+let lastFrame = 0;
+let slowFrames = 0;
+let fastFrames = 0;
 
-  window.addEventListener("resize", () => {
-    const s = renderer.getDrawingBufferSize(new THREE.Vector2());
-    composer!.setSize(s.x, s.y);
-    gtao.setSize(Math.max(1, Math.floor(s.x * aoScale)), Math.max(1, Math.floor(s.y * aoScale)));
-  });
+function requestRender() {
+  if (!loaded || loopRunning) return;
+  loopRunning = true;
+  lastFrame = performance.now();
+  requestAnimationFrame(animate);
 }
 
-function startLoop() {
-  let lastTime = performance.now();
+function setPixelRatio(next: number) {
+  const clamped = Math.max(1, Math.min(next, window.devicePixelRatio || 1, dprCap));
+  if (Math.abs(clamped - pixelRatio) < 0.01) return;
+  pixelRatio = clamped;
+  renderer.setPixelRatio(pixelRatio);
+  renderer.setSize(window.innerWidth, window.innerHeight, false);
+  lastCamX = NaN;
+}
 
-  const animate = (now: number) => {
-    requestAnimationFrame(animate);
-    const dt = Math.min((now - lastTime) * 0.001, 0.05);
-    lastTime = now;
-
-    if (pointers.size === 0) {
-      camX += velX * dt;
-      camZ += velZ * dt;
-      const damp = Math.exp(-dt * 5.8);
-      velX *= damp;
-      velZ *= damp;
+function governQuality(frameMs: number, moving: boolean) {
+  if (!moving || frameMs <= 0) return;
+  if (frameMs > 22) {
+    slowFrames++;
+    fastFrames = 0;
+    if (slowFrames >= 8 && pixelRatio > 1.01) {
+      setPixelRatio(pixelRatio - 0.25);
+      slowFrames = 0;
     }
+  } else if (frameMs < 14) {
+    fastFrames++;
+    slowFrames = 0;
+    if (fastFrames >= 90 && pixelRatio < Math.min(window.devicePixelRatio || 1, dprCap) - 0.01) {
+      setPixelRatio(pixelRatio + 0.25);
+      fastFrames = 0;
+    }
+  } else {
+    slowFrames = 0;
+    fastFrames = 0;
+  }
+}
 
-    viewHeight += (targetViewHeight - viewHeight) * (1 - Math.exp(-dt * 11));
+let lastCamX = NaN;
+let lastCamZ = NaN;
+let lastViewH = NaN;
+let lastHalfW = NaN;
+let lastHalfH = NaN;
 
-    // Seamless pseudo-infinite wraparound
-    camZ = ((camZ % tileH) + tileH) % tileH;
+function animate(now: number) {
+  const frameMs = now - lastFrame;
+  const dt = Math.min(frameMs * 0.001, 0.05);
+  lastFrame = now;
 
-    const aspect = window.innerWidth / Math.max(window.innerHeight, 1);
-    const halfH = viewHeight * 0.5;
-    const halfW = halfH * aspect;
+  if (pointers.size === 0) {
+    camX += velX * dt;
+    camZ += velZ * dt;
+    const damp = Math.exp(-dt * 5.8);
+    velX *= damp;
+    velZ *= damp;
+    if (Math.hypot(velX, velZ) < 0.002) {
+      velX = 0;
+      velZ = 0;
+    }
+  }
 
+  viewHeight += (targetViewHeight - viewHeight) * (1 - Math.exp(-dt * 11));
+  if (Math.abs(targetViewHeight - viewHeight) < 0.002) viewHeight = targetViewHeight;
+
+  // Seamless pseudo-infinite wraparound
+  camZ = ((camZ % tileH) + tileH) % tileH;
+
+  const aspect = window.innerWidth / Math.max(window.innerHeight, 1);
+  const halfH = viewHeight * 0.5;
+  const halfW = halfH * aspect;
+
+  const changed =
+    camX !== lastCamX ||
+    camZ !== lastCamZ ||
+    viewHeight !== lastViewH ||
+    halfW !== lastHalfW ||
+    halfH !== lastHalfH;
+
+  if (changed) {
     camera.left = -halfW;
     camera.right = halfW;
     camera.top = halfH;
@@ -252,11 +282,9 @@ function startLoop() {
     camera.lookAt(camX, 0, camZ);
     camera.updateProjectionMatrix();
 
-    // Dark plate underneath the wall, follows the camera
     plateMesh.scale.set(halfW * 3 + 8, 1, halfH * 3 + 8);
     plateMesh.position.set(camX, -0.02, camZ);
 
-    // Move key shadow camera with viewport, snapped to shadow texels to prevent shimmer
     const shadowHalf = Math.max(halfW, halfH) * 1.15 + 3;
     const texelSize = (shadowHalf * 2) / shadowRes;
     const sx = Math.round(camX / texelSize) * texelSize;
@@ -272,8 +300,6 @@ function startLoop() {
     rimLight.position.set(camX + 16, 13, camZ + 14);
     rimLight.target.position.set(camX, 0, camZ);
 
-    // Populate visible keycap instances: each row repeats with its own period,
-    // and the 6-row block repeats vertically.
     for (const b of bucketsByName.values()) b.count = 0;
 
     const minTz = Math.floor((camZ - halfH - 3.0) / tileH) - 1;
@@ -317,11 +343,27 @@ function startLoop() {
       }
     }
 
-    if (composer) composer.render();
-    else renderer.render(scene, camera);
-  };
+    lastCamX = camX;
+    lastCamZ = camZ;
+    lastViewH = viewHeight;
+    lastHalfW = halfW;
+    lastHalfH = halfH;
+    renderer.render(scene, camera);
+  }
 
-  requestAnimationFrame(animate);
+  const moving =
+    pointers.size > 0 ||
+    velX !== 0 ||
+    velZ !== 0 ||
+    viewHeight !== targetViewHeight;
+
+  governQuality(frameMs, moving);
+
+  if (moving || pointers.size > 0) {
+    requestAnimationFrame(animate);
+  } else {
+    loopRunning = false;
+  }
 }
 
 // Load leveled 16-mesh Cherry MX GLB
@@ -372,7 +414,8 @@ loader.load(
     }
 
     statusEl.hidden = true;
-    startLoop();
+    loaded = true;
+    requestRender();
   },
   undefined,
   (err) => {
