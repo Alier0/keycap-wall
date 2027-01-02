@@ -85,6 +85,13 @@ export function createInspectMode(host: InspectHost) {
   const modelCenter = geo.boundingBox!.getCenter(new THREE.Vector3());
   const keyMesh = new THREE.Mesh(geo, host.inspectMaterial);
   keyMesh.position.copy(modelCenter).negate();
+  // Render the lifted key after the wall. Clearing only depth prevents the
+  // fading neighbors from cutting into its silhouette, while retaining the
+  // key's own depth testing and self-occlusion.
+  keyMesh.renderOrder = 1000;
+  keyMesh.onBeforeRender = (renderer) => {
+    renderer.clearDepth();
+  };
   keyMesh.frustumCulled = false;
   pivot.add(keyMesh);
   scene.add(pivot);
