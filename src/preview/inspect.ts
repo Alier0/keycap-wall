@@ -1,7 +1,7 @@
 import * as THREE from "three";
 import type { WallFade } from "./materials";
 
-// Inspect mode for the preview wall: tap a keycap, it lifts and spins to the
+// Inspect mode for the preview wall: tap a keycap, it floats and tumbles toward the
 // centre while the rest of the wall fades out and lighting crossfades to real-time.
 
 export interface Placement {
@@ -30,14 +30,134 @@ export interface InspectHost {
   keyStyle: (key: number) => [number, number, number, number];
 }
 
-const ENTER_S = 1.05;
-const EXIT_S = 0.95;
+const ENTER_S = 1.25;
+const EXIT_S = 1.15;
 const FADE_S = 0.5;
 const TAP_PX = 10;
 const TAP_MS = 450;
 
 const easeInOut = (t: number) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
 const easeOut = (t: number) => 1 - Math.pow(1 - t, 3);
+const smooth = (t: number) => {
+  const x = clamp01(t);
+  return x * x * (3 - 2 * x);
+};
+function clamp01(t: number) { return Math.max(0, Math.min(1, t)); }
+
+interface Flight {
+  duration: number;
+  rotations: THREE.Quaternion[];
+  lateral: THREE.Vector2;
+  lift: number;
+  axis: THREE.Vector3;
+  turns: number;
+}
+
+function rotationVector(q: THREE.Quaternion, out: THREE.Vector3) {
+  const sign = q.w < 0 ? -1 : 1;
+  const x = q.x * sign, y = q.y * sign, z = q.z * sign, w = q.w * sign;
+  const len = Math.hypot(x, y, z);
+  if (len < 1e-8) return out.set(0, 0, 0);
+  return out.set(x, y, z).multiplyScalar((2 * Math.atan2(len, w)) / len);
+}
+
+// Precompute each flight so the motion is identical at any frame rate.
+function createFlight(start: THREE.Quaternion, returning: boolean): Flight {
+  let seed = Math.floor(Math.random() * 4294967296) >>> 0;
+  const rand = () => {
+    seed = (seed + 0x6D2B79F5) >>> 0;
+    let t = seed;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  const randomAxis = () => {
+    const y = rand() * 2 - 1;
+    const a = rand() * Math.PI * 2;
+    const r = Math.sqrt(1 - y * y);
+    return new THREE.Vector3(Math.cos(a) * r, y, Math.sin(a) * r);
+  };
+
+  const duration = returning ? 1.05 + rand() * 0.15 : 1.12 + rand() * 0.26;
+  const axis = randomAxis();
+  let second = randomAxis();
+  second.addScaledVector(axis, -second.dot(axis));
+  if (second.lengthSq() < 1e-6) {
+    second.set(Math.abs(axis.x) < 0.8 ? 1 : 0, Math.abs(axis.x) < 0.8 ? 0 : 1, 0);
+    second.addScaledVector(axis, -second.dot(axis));
+  }
+  second.normalize();
+
+  const sign = rand() < 0.5 ? -1 : 1;
+  const turns = sign * (returning ? 0.28 + rand() * 0.30 : 0.60 + rand() * 0.80);
+  const settleAt = returning ? 0.38 : 0.48 + rand() * 0.06;
+  const damping = 1.5 + rand() * 0.9;
+  const precession = (rand() < 0.5 ? -1 : 1) * (0.45 + rand() * 0.4);
+  const phase = rand() * Math.PI * 2;
+  const wobble = 0.18 + rand() * 0.16;
+  const lateralAngle = rand() * Math.PI * 2;
+  const lateral = new THREE.Vector2(Math.cos(lateralAngle), Math.sin(lateralAngle))
+    .multiplyScalar(returning ? 0.035 + rand() * 0.025 : 0.055 + rand() * 0.035);
+
+  const steps = 240;
+  const h = duration / steps;
+  const freeTime = duration * settleAt;
+  const initialSpeed = turns * Math.PI * 2 * damping / (1 - Math.exp(-damping * freeTime));
+  const rotations: THREE.Quaternion[] = [start.clone()];
+  const q = start.clone();
+  const dq = new THREE.Quaternion();
+  const omega = new THREE.Vector3();
+  const movingAxis = new THREE.Vector3();
+  const error = new THREE.Vector3();
+  const a0 = new THREE.Vector3();
+  const b0 = new THREE.Vector3();
+
+  const velocity = (t: number, out: THREE.Vector3) => {
+    const p = t / freeTime;
+    movingAxis.copy(axis).applyAxisAngle(second, precession * Math.sin(Math.PI * p));
+    out.copy(movingAxis)
+      .addScaledVector(second, wobble * Math.sin(phase + Math.PI * 2 * p))
+      .normalize()
+      .multiplyScalar(initialSpeed * Math.exp(-damping * t));
+    // Returning flight starts gently from rest.
+    if (returning) out.multiplyScalar(smooth(t / 0.16));
+    return out;
+  };
+
+  let springStarted = false;
+  for (let i = 1; i <= steps; i++) {
+    const t = i * h;
+    if (t <= freeTime + 1e-9) {
+      velocity(t - h * 0.5, omega);
+      const angle = omega.length() * h;
+      if (angle > 1e-10) {
+        dq.setFromAxisAngle(movingAxis.copy(omega).normalize(), angle);
+        q.premultiply(dq).normalize();
+      }
+    } else {
+      if (!springStarted) {
+        springStarted = true;
+        rotationVector(q, a0);
+        velocity(freeTime - h * 0.5, omega);
+      }
+      // Analytical critically damped spring, retaining the free flight's velocity.
+      const elapsed = Math.max(0, t - freeTime);
+      const omegaSpring = returning ? 13.5 : 12.5;
+      const w = omegaSpring * (1.25 / duration);
+      b0.copy(omega).addScaledVector(a0, w);
+      error.copy(a0).addScaledVector(b0, elapsed).multiplyScalar(Math.exp(-w * elapsed));
+      // Remove only the negligible residual near the end.
+      error.multiplyScalar(1 - smooth((t / duration - 0.90) / 0.10));
+      const angle = error.length();
+      if (angle > 1e-9) q.setFromAxisAngle(movingAxis.copy(error).divideScalar(angle), angle);
+      else q.identity();
+    }
+    rotations.push(q.clone());
+  }
+  rotations[steps].identity();
+  return { duration, rotations, lateral, lift: 0.45 + rand() * 0.35, axis, turns };
+}
+
 const clamp = (v: number, a: number, b: number) => Math.max(a, Math.min(b, v));
 
 export function createInspectMode(host: InspectHost) {
@@ -83,7 +203,6 @@ export function createInspectMode(host: InspectHost) {
   let userScale = 1;
 
   const qUser = new THREE.Quaternion();
-  const spinAxis = new THREE.Vector3(0, 1, 0);
   let inertiaAxis = new THREE.Vector3(1, 0, 0);
   let inertiaSpeed = 0; // rad/s
 
@@ -137,6 +256,9 @@ export function createInspectMode(host: InspectHost) {
     return want / 1.815;
   }
 
+  let flight: Flight | null = null;
+  const identityQ = new THREE.Quaternion();
+
   function open(p: Placement) {
     selected = p;
     slot.set(p.x, 0, p.z).add(modelCenter);
@@ -146,6 +268,7 @@ export function createInspectMode(host: InspectHost) {
     userScale = 1;
     qUser.identity();
     inertiaSpeed = 0;
+    flight = createFlight(identityQ, false);
     const st = host.keyStyle(p.key);
     styleArr.set(st);
     styleAttr.needsUpdate = true;
@@ -163,6 +286,7 @@ export function createInspectMode(host: InspectHost) {
     mode = "exiting";
     animT = 0;
     inertiaSpeed = 0;
+    flight = createFlight(qUser.clone(), true);
     closeBtn.style.opacity = "0";
     closeBtn.style.pointerEvents = "none";
     host.requestRender();
@@ -181,32 +305,112 @@ export function createInspectMode(host: InspectHost) {
     host.wallFade.color.value.set(fadeColor.r, fadeColor.g, fadeColor.b);
   }
 
-  const qSpin = new THREE.Quaternion();
   const qTilt = new THREE.Quaternion();
   const qTmp = new THREE.Quaternion();
-  const tiltAxis = new THREE.Vector3(1, 0, 0);
   const camRight = new THREE.Vector3();
   const camUp = new THREE.Vector3();
   const fadeColor = { r: 0, g: 0, b: 0 };
 
+  const corners: THREE.Vector3[] = [];
+  {
+    const bb = geo.boundingBox!;
+    for (let i = 0; i < 8; i++) {
+      corners.push(new THREE.Vector3(
+        i & 1 ? bb.max.x : bb.min.x,
+        i & 2 ? bb.max.y : bb.min.y,
+        i & 4 ? bb.max.z : bb.min.z
+      ).sub(modelCenter));
+    }
+  }
+  const corner = new THREE.Vector3();
+
+  function sampleFlight(f: Flight, u: number, out: THREE.Quaternion) {
+    const x = clamp(u, 0, 1) * (f.rotations.length - 1);
+    const i = Math.min(Math.floor(x), f.rotations.length - 2);
+    return out.copy(f.rotations[i]).slerp(f.rotations[i + 1], x - i).normalize();
+  }
+
+  // Keep the rotating key inside the viewport without jumping at the start,
+  // where a tapped key may already be partly cut off by the screen edge.
+  function containFlight(weight: number) {
+    if (weight <= 0) return;
+    const v = host.view();
+    const halfH = v.h * 0.5;
+    const halfW = halfH * window.innerWidth / Math.max(window.innerHeight, 1);
+    camera.getWorldQuaternion(qTilt);
+    camRight.set(1, 0, 0).applyQuaternion(qTilt);
+    camUp.set(0, 1, 0).applyQuaternion(qTilt);
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    for (const c of corners) {
+      corner.copy(c).multiplyScalar(pivot.scale.x).applyQuaternion(pivot.quaternion);
+      const x = corner.dot(camRight), y = corner.dot(camUp);
+      minX = Math.min(minX, x); maxX = Math.max(maxX, x);
+      minY = Math.min(minY, y); maxY = Math.max(maxY, y);
+    }
+    const margin = Math.min(halfW, halfH) * 0.035;
+    const availX = Math.max(0.01, (halfW - margin) * 2);
+    const availY = Math.max(0.01, (halfH - margin) * 2);
+    const fit = Math.min(1, availX / Math.max(maxX - minX, 1e-6), availY / Math.max(maxY - minY, 1e-6));
+    const scaleFit = 1 + (fit - 1) * weight;
+    if (scaleFit < 1) {
+      pivot.scale.multiplyScalar(scaleFit);
+      minX *= scaleFit; maxX *= scaleFit; minY *= scaleFit; maxY *= scaleFit;
+    }
+    const cx = (pivot.position.x - v.x) * camRight.x + (pivot.position.z - v.z) * camRight.z;
+    const cy = (pivot.position.x - v.x) * camUp.x + (pivot.position.z - v.z) * camUp.z;
+    let dx = 0, dy = 0;
+    if (cx + minX < -halfW + margin) dx = -halfW + margin - (cx + minX);
+    else if (cx + maxX > halfW - margin) dx = halfW - margin - (cx + maxX);
+    if (cy + minY < -halfH + margin) dy = -halfH + margin - (cy + minY);
+    else if (cy + maxY > halfH - margin) dy = halfH - margin - (cy + maxY);
+    pivot.position.addScaledVector(camRight, dx * weight).addScaledVector(camUp, dy * weight);
+    // Orthographic camera looks down from +Y; remain well below its near plane.
+    pivot.position.y = Math.min(pivot.position.y, camera.position.y - camera.near - 3);
+  }
+
   // progress u: 0 = in slot, 1 = presented
   function pose(u: number) {
-    const e = easeInOut(u);
-    pivot.position.lerpVectors(slot, centre, e);
-    pivot.position.y += Math.sin(Math.PI * e) * 0.6;
-    const s = 1 + (targetScale * userScale - 1) * e;
-    pivot.scale.setScalar(s);
-    // one full turn around Y plus a slight tilt that returns to zero
-    qSpin.setFromAxisAngle(spinAxis, Math.PI * 2 * e);
-    qTilt.setFromAxisAngle(tiltAxis, Math.sin(Math.PI * e) * 0.42);
-    pivot.quaternion.copy(qTilt).multiply(qSpin).multiply(qUser);
+    if (flight && mode === "entering") {
+      const t = clamp(u, 0, 1);
+      const e = easeOut(t);
+      const v = host.view();
+      const screenW = v.h * window.innerWidth / Math.max(window.innerHeight, 1);
+      const arc = Math.sin(Math.PI * t);
+      const curve = arc * (1 - t) * 2.2;
+      pivot.position.lerpVectors(slot, centre, e);
+      pivot.position.x += flight.lateral.x * Math.min(screenW, v.h) * curve;
+      pivot.position.z -= flight.lateral.y * Math.min(screenW, v.h) * curve;
+      pivot.position.y += arc * arc * flight.lift;
+      pivot.scale.setScalar(1 + (targetScale * userScale - 1) * e);
+      sampleFlight(flight, t, pivot.quaternion);
+      containFlight(smooth(t / 0.22) * (1 - smooth((t - 0.85) / 0.15)));
+      return;
+    }
+    if (flight && mode === "exiting") {
+      const t = clamp(1 - u, 0, 1);
+      const e = easeInOut(t);
+      const v = host.view();
+      const screenW = v.h * window.innerWidth / Math.max(window.innerHeight, 1);
+      const arc = Math.sin(Math.PI * t);
+      pivot.position.lerpVectors(centre, slot, e);
+      pivot.position.x += flight.lateral.x * Math.min(screenW, v.h) * arc * arc;
+      pivot.position.z -= flight.lateral.y * Math.min(screenW, v.h) * arc * arc;
+      pivot.position.y += arc * arc * flight.lift * 0.7;
+      pivot.scale.setScalar(targetScale * userScale + (1 - targetScale * userScale) * e);
+      sampleFlight(flight, t, pivot.quaternion);
+      containFlight(smooth(t / 0.15) * (1 - smooth((t - 0.78) / 0.22)));
+      return;
+    }
+    pivot.position.copy(u < 0.5 ? slot : centre);
+    pivot.scale.setScalar(u < 0.5 ? 1 : targetScale * userScale);
+    pivot.quaternion.copy(qUser);
   }
 
   function update(dt: number) {
     if (mode === "wall") return;
     if (mode === "entering") {
       animT += dt;
-      const u = clamp(animT / ENTER_S, 0, 1);
+      const u = clamp(animT / (flight?.duration ?? ENTER_S), 0, 1);
       fade = clamp(animT / FADE_S, 0, 1);
       fade = fade * fade * (3 - 2 * fade);
       pose(u);
@@ -218,15 +422,11 @@ export function createInspectMode(host: InspectHost) {
       }
     } else if (mode === "exiting") {
       animT += dt;
-      const u = clamp(animT / EXIT_S, 0, 1);
+      const exitDuration = flight?.duration ?? EXIT_S;
+      const u = clamp(animT / exitDuration, 0, 1);
       // lighting and wall return during the second half, when the key faces up again
-      const f = clamp((animT - (EXIT_S - FADE_S - 0.15)) / FADE_S, 0, 1);
+      const f = clamp((animT - (exitDuration - FADE_S - 0.15)) / FADE_S, 0, 1);
       fade = 1 - f * f * (3 - 2 * f);
-      // unwind user rotation gradually so it lands aligned
-      if (u < 1) {
-        const k = Math.exp(-dt * 6);
-        qUser.slerp(new THREE.Quaternion(), 1 - k);
-      }
       pose(1 - u);
       if (u >= 1) {
         mode = "wall";
