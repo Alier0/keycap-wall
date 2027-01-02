@@ -72,25 +72,27 @@ function flightTilt(t: number) {
   const s = (t - TILT_PEAK) / (1 - TILT_PEAK);
   return tiltSpring(s) - s ** 3 * (springCorrection[0] + s * (springCorrection[1] + s * springCorrection[2]));
 }
-// Lift momentum carries into an underdamped settling motion. The same curve
-// runs before and after the lift-to-idle seam, preserving velocity.
-const QUINTIC_BLEND = (t: number) => {
+// Approach the viewer with remaining momentum, pass the resting distance
+// once, and return smoothly without a second overshoot.
+const APPROACH_OVERSHOOT = 0.04;
+const APPROACH_CROSSING_SPEED = 0.42857143;
+const APPROACH_PEAK_S = 0.14;
+const APPROACH_SETTLE_S = 1.05;
+
+const easeApproach = (t: number) => {
   const x = clamp01(t);
-  return x * x * x * (x * (x * 6 - 15) + 10);
+  return x * x * x * (9.14285714 + x * (-13.50000000 + x * 5.35714286));
 };
+
 function settlingCurve(time: number) {
   const s = time - ENTER_S;
-  if (s <= -0.25 || s >= 2.2) return 0;
-  let value: number;
-  if (s < 0) {
-    const z = (s + 0.25) / 0.25;
-    value = 0.25 * (z ** 3 - 0.5 * z ** 4 + 12 * (z ** 3 / 3 - z ** 4 / 2 + z ** 5 / 5));
-  } else {
-    value = Math.exp(-1.6 * s) * (0.22500000 * Math.cos(2 * Math.PI * s / 1.15)
-      + 0.24891833 * Math.sin(2 * Math.PI * s / 1.15));
-    value *= 1 - QUINTIC_BLEND((s - 1.7) / 0.5);
+  if (s <= 0 || s >= APPROACH_SETTLE_S) return 0;
+  if (s < APPROACH_PEAK_S) {
+    const u = s / APPROACH_PEAK_S;
+    return APPROACH_OVERSHOOT * (1.5 * u - 0.5 * u * u * u);
   }
-  return value / 0.27403410;
+  const u = (s - APPROACH_PEAK_S) / (APPROACH_SETTLE_S - APPROACH_PEAK_S);
+  return APPROACH_OVERSHOOT * (1 - u * u * u * (u * (u * 6 - 15) + 10));
 }
 
 const smooth = (t: number) => {
@@ -255,9 +257,7 @@ export function createInspectMode(host: InspectHost) {
   const idleUp = new THREE.Vector3();
   let idleBob = 0;
   let settlingActive = false;
-  const settlingAxis = new THREE.Vector3();
-  const settlingDirection = new THREE.Vector3();
-  const settlingOffset = new THREE.Vector3();
+  let settlingDepth = 0;
   const idleOffset = new THREE.Vector3();
 
   function setIdleTarget(target: number, duration: number) {
@@ -292,7 +292,7 @@ export function createInspectMode(host: InspectHost) {
     idleBias.set(0, 0, 0);
     idleBobBias = 0;
     settlingActive = false;
-    settlingOffset.set(0, 0, 0);
+    settlingDepth = 0;
     idleOffset.set(0, 0, 0);
     idleRotation.identity();
     idleBob = 0;
@@ -373,25 +373,14 @@ export function createInspectMode(host: InspectHost) {
     idleUp.set(0, 1, 0).applyQuaternion(idleCamera);
     const bob = rawIdle(idleTime, rawIdleRotation);
     idleAxis.copy(rawIdleRotation).sub(idleBias).applyQuaternion(idleCamera);
-    let regularBob = bob - idleBobBias;
-    settlingOffset.set(0, 0, 0);
-    if (settlingActive) {
-      const settle = settlingCurve(idleTime);
-      // Bring in the calm float as the initial settling motion fades.
-      const calm = QUINTIC_BLEND((idleTime - ENTER_S * 0.5) / 1.8);
-      const regular = 0.35 + 0.65 * calm;
-      idleAxis.multiplyScalar(regular);
-      regularBob *= regular;
-      idleAxis.addScaledVector(settlingAxis, THREE.MathUtils.degToRad(7) * settle);
-      // 1.25 mm at key scale, continuing the direction of the lift.
-      settlingOffset.copy(settlingDirection).multiplyScalar(0.125 * settle * idleAmount);
-    }
+    const regularBob = bob - idleBobBias;
+    settlingDepth = settlingActive ? settlingCurve(idleTime) * idleAmount : 0;
     idleAxis.multiplyScalar(idleAmount);
     const angle = idleAxis.length();
     if (angle > 1e-10) idleRotation.setFromAxisAngle(idleAxis.divideScalar(angle), angle);
     else idleRotation.identity();
     idleBob = regularBob * idleAmount;
-    idleOffset.copy(idleUp).multiplyScalar(idleBob).add(settlingOffset);
+    idleOffset.copy(idleUp).multiplyScalar(idleBob);
   }
 
   // Align the idle motion at the handoff with the incoming lift, avoiding
@@ -420,10 +409,6 @@ export function createInspectMode(host: InspectHost) {
     idleBias.copy(rawIdleRotation).multiplyScalar(0.5);
     idleBobBias = bob * 0.5;
     settlingActive = true;
-    settlingAxis.copy(f.axis).negate();
-    settlingDirection.set(travel.x, 0, travel.z);
-    if (settlingDirection.lengthSq() > 1e-10) settlingDirection.normalize();
-    else settlingDirection.copy(idleUp);
   }
 
   function entryIdle(time: number) {
@@ -440,6 +425,14 @@ export function createInspectMode(host: InspectHost) {
     renderIdle();
   }
 
+  let returnScaleVelocity = 0;
+
+  function applyDepthSettle(ratio: number) {
+    if (settlingDepth === 0) return;
+    pivot.position.y += (centre.y - slot.y) * settlingDepth;
+    pivot.scale.multiplyScalar(1 + (targetScale * userScale - 1) * settlingDepth * ratio / pivot.scale.x);
+  }
+
   let flight: Flight | null = null;
   const identityQ = new THREE.Quaternion();
   const returnLinearVelocity = new THREE.Vector3();
@@ -451,6 +444,7 @@ export function createInspectMode(host: InspectHost) {
   function captureReturnVelocity() {
     returnLinearVelocity.set(0, 0, 0);
     returnAngularVelocity.set(0, 0, 0);
+    returnScaleVelocity = 0;
     if (idleAmount > 0) {
       const savedTime = idleTime;
       const savedRotation = idleRotation.clone();
@@ -465,12 +459,17 @@ export function createInspectMode(host: InspectHost) {
       renderIdle();
       const beforeQ = idleRotation.clone();
       const beforeOffset = idleOffset.clone();
+      const beforeDepth = settlingDepth;
       idleTime = savedTime + eps;
       idleAmount = savedAmount + amountRate * eps;
       renderIdle();
       const afterQ = idleRotation.clone();
       const afterOffset = idleOffset.clone().sub(beforeOffset);
-      returnLinearVelocity.copy(afterOffset).multiplyScalar(pivot.scale.x / (2 * eps));
+      const depthVelocity = (settlingDepth - beforeDepth) / (2 * eps);
+      const ratio = userScale / restUserScale;
+      returnLinearVelocity.copy(afterOffset).multiplyScalar(restScale.x * ratio / (2 * eps));
+      returnLinearVelocity.y += (centre.y - slot.y) * depthVelocity;
+      returnScaleVelocity = (targetScale * userScale - 1) * depthVelocity * ratio;
 
       const delta = afterQ.multiply(beforeQ.invert()).normalize();
       if (delta.w < 0) delta.set(-delta.x, -delta.y, -delta.z, -delta.w);
@@ -666,8 +665,10 @@ export function createInspectMode(host: InspectHost) {
     if (flight && mode === "entering") {
       const t = clamp(u, 0, 1);
       const e = easeFlight(t);
+      const approach = easeApproach(t);
       pivot.position.lerpVectors(slot, centre, e);
-      pivot.scale.setScalar(1 + (targetScale * userScale - 1) * e);
+      pivot.position.y = slot.y + (centre.y - slot.y) * approach;
+      pivot.scale.setScalar(1 + (targetScale * userScale - 1) * approach);
       sampleFlight(flight, t, pivot.quaternion);
       containFlight(smooth(t / 0.22) * (1 - smooth((t - 0.85) / 0.15)));
       entryBasePosition.copy(pivot.position);
@@ -695,7 +696,8 @@ export function createInspectMode(host: InspectHost) {
         }
       }
       pivot.position.addScaledVector(returnLinearVelocity, flight.duration * initialVelocityWeight(t));
-      pivot.scale.setScalar(returnScale + (1 - returnScale) * e);
+      pivot.scale.setScalar(returnScale + (1 - returnScale) * e
+        + returnScaleVelocity * flight.duration * initialVelocityWeight(t));
       sampleFlight(flight, t, pivot.quaternion);
       containFlight(smooth(t / 0.15), e);
       return;
@@ -708,6 +710,7 @@ export function createInspectMode(host: InspectHost) {
         pivot.position.addScaledVector(idleOffset, pivot.scale.x);
         pivot.quaternion.premultiply(idleRotation).normalize();
       }
+      applyDepthSettle(userScale / restUserScale);
       return;
     }
     pivot.position.copy(u < 0.5 ? slot : centre);
