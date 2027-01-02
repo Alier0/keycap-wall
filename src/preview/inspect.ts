@@ -131,7 +131,8 @@ export function createInspectMode(host: InspectHost) {
   const tmpM = new THREE.Matrix4();
   const zeroM = new THREE.Matrix4().makeScale(0, 0, 0);
   const bg = new THREE.Color(0x050506);
-  const inspectBg = new THREE.Color(0x0b0c0f);
+  const inspectBg = new THREE.Color(0x000000);
+  const vignette = document.querySelector<HTMLElement>(".vignette");
 
   // pointer tracking
   const pts = new Map<number, { x: number; y: number }>();
@@ -216,13 +217,15 @@ export function createInspectMode(host: InspectHost) {
   closeBtn.addEventListener("click", (e) => { e.stopPropagation(); close(); });
 
   function applyWallFade() {
-    const visible = fade < 0.999;
+    const visible = fade < 1;
     for (const b of host.buckets) b.visible = visible;
     host.plate.visible = visible;
     host.wallFade.amount.value = fade;
     host.realtime.value = fade;
     const background = scene.background as THREE.Color;
+    // Scene color backgrounds are written directly, without tone mapping.
     background.copy(bg).lerp(inspectBg, fade);
+    if (vignette) vignette.style.opacity = fade > 0 ? String(1 - fade) : "";
     background.getRGB(fadeColor, THREE.SRGBColorSpace);
     host.wallFade.color.value.set(fadeColor.r, fadeColor.g, fadeColor.b);
   }
