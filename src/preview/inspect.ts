@@ -1,8 +1,8 @@
 import * as THREE from "three";
 import type { WallFade } from "./materials";
 
-// Inspect mode for the preview wall: tap a keycap, it floats and tumbles toward the
-// centre while the rest of the wall fades out and lighting crossfades to real-time.
+// Inspect mode for the preview wall: tap a keycap, it rises toward the centre
+// with a gentle tilt while the rest of the wall fades out and lighting crossfades.
 
 export interface Placement {
   x: number;
@@ -30,13 +30,11 @@ export interface InspectHost {
   keyStyle: (key: number) => [number, number, number, number];
 }
 
-const ENTER_S = 1.25;
-const EXIT_S = 1.15;
-const FADE_S = 0.5;
+const ENTER_S = 0.85;
+const EXIT_S = 0.85;
 const TAP_PX = 10;
 const TAP_MS = 450;
 
-const easeInOut = (t: number) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
 const easeOut = (t: number) => 1 - Math.pow(1 - t, 3);
 const smooth = (t: number) => {
   const x = clamp01(t);
@@ -46,308 +44,26 @@ function clamp01(t: number) { return Math.max(0, Math.min(1, t)); }
 
 interface Flight {
   duration: number;
-  rotations: THREE.Quaternion[];
-  lateral: THREE.Vector2;
-  lift: number;
+  start: THREE.Quaternion;
+  axis: THREE.Vector3;
+  tilt: number;
+  yaw: number;
 }
 
-interface BodyInertia {
-  moments: [number, number, number];
-  // Maps principal-axis coordinates into the keycap's local coordinates.
-  basis: THREE.Quaternion;
-}
+const YAW_AXIS = new THREE.Vector3(0, 1, 0);
 
-interface DiagonalBasis {
-  values: number[];
-  vectors: number[][];
-}
-
-function diagonalize(input: number[][]): DiagonalBasis {
-  const a = input.map(row => row.slice());
-  const v = [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
-  const scale = Math.max(Math.abs(a[0][0]), Math.abs(a[1][1]), Math.abs(a[2][2]), 1e-20);
-  for (let sweep = 0; sweep < 32; sweep++) {
-    const off = Math.abs(a[0][1]) + Math.abs(a[0][2]) + Math.abs(a[1][2]);
-    if (off < scale * 1e-12) break;
-    for (let p = 0; p < 2; p++) {
-      for (let q = p + 1; q < 3; q++) {
-        if (Math.abs(a[p][q]) < scale * 1e-15) continue;
-        const tau = (a[q][q] - a[p][p]) / (2 * a[p][q]);
-        const t = (tau < 0 ? -1 : 1) / (Math.abs(tau) + Math.sqrt(1 + tau * tau));
-        const c = 1 / Math.sqrt(1 + t * t);
-        const s = t * c;
-        const apq = a[p][q];
-        a[p][p] -= t * apq;
-        a[q][q] += t * apq;
-        a[p][q] = a[q][p] = 0;
-        const k = 3 - p - q;
-        const akp = a[k][p], akq = a[k][q];
-        a[k][p] = a[p][k] = c * akp - s * akq;
-        a[k][q] = a[q][k] = s * akp + c * akq;
-        for (let r = 0; r < 3; r++) {
-          const vp = v[r][p], vq = v[r][q];
-          v[r][p] = c * vp - s * vq;
-          v[r][q] = s * vp + c * vq;
-        }
-      }
-    }
-  }
-  return { values: [a[0][0], a[1][1], a[2][2]], vectors: v };
-}
-
-// Uniform-density volume integral over tetrahedra formed by the closed mesh.
-function computeInertia(geometry: THREE.BufferGeometry): BodyInertia {
-  const pos = geometry.getAttribute("position");
-  const index = geometry.getIndex();
-  const count = index ? index.count : pos.count;
-  let mass = 0;
-  const first = [0, 0, 0];
-  const second = [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
-  const a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3();
-  const cross = new THREE.Vector3();
-  for (let i = 0; i + 2 < count; i += 3) {
-    a.fromBufferAttribute(pos, index ? index.getX(i) : i);
-    b.fromBufferAttribute(pos, index ? index.getX(i + 1) : i + 1);
-    c.fromBufferAttribute(pos, index ? index.getX(i + 2) : i + 2);
-    const volume = a.dot(cross.crossVectors(b, c)) / 6;
-    mass += volume;
-    const av = [a.x, a.y, a.z], bv = [b.x, b.y, b.z], cv = [c.x, c.y, c.z];
-    const sum = [a.x + b.x + c.x, a.y + b.y + c.y, a.z + b.z + c.z];
-    for (let j = 0; j < 3; j++) {
-      first[j] += volume * sum[j] / 4;
-      for (let k = j; k < 3; k++) {
-        second[j][k] += volume * (
-          av[j] * av[k] + bv[j] * bv[k] + cv[j] * cv[k] + sum[j] * sum[k]
-        ) / 20;
-      }
-    }
-  }
-  if (Math.abs(mass) < 1e-12) throw new Error("Cannot compute keycap inertia from an empty mesh");
-  // Signed volume makes the result independent of a global reversal of winding.
-  const cm = first.map(x => x / mass);
-  const cov = [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
-  for (let j = 0; j < 3; j++) {
-    for (let k = j; k < 3; k++) {
-      cov[j][k] = cov[k][j] = second[j][k] / mass - cm[j] * cm[k];
-    }
-  }
-  const trace = cov[0][0] + cov[1][1] + cov[2][2];
-  const tensor = cov.map((row, j) => row.map((x, k) => (j === k ? trace : 0) - x));
-  const { values, vectors } = diagonalize(tensor);
-  const x = new THREE.Vector3(vectors[0][0], vectors[1][0], vectors[2][0]).normalize();
-  const y = new THREE.Vector3(vectors[0][1], vectors[1][1], vectors[2][1]).normalize();
-  const z = new THREE.Vector3(vectors[0][2], vectors[1][2], vectors[2][2]).normalize();
-  if (x.dot(new THREE.Vector3().crossVectors(y, z)) < 0) z.negate();
-  const basis = new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().makeBasis(x, y, z));
-  return { moments: [values[0], values[1], values[2]], basis };
-}
-
-function rotationVector(q: THREE.Quaternion, out: THREE.Vector3) {
-  const sign = q.w < 0 ? -1 : 1;
-  const x = q.x * sign, y = q.y * sign, z = q.z * sign, w = q.w * sign;
-  const len = Math.hypot(x, y, z);
-  if (len < 1e-8) return out.set(0, 0, 0);
-  return out.set(x, y, z).multiplyScalar((2 * Math.atan2(len, w)) / len);
-}
-
-const SETTLE_AT = 0.65;
-
-function flightConverged(f: Flight): boolean {
-  const last = f.rotations.length - 1;
-  const q = f.rotations[last];
-  const angle = 2 * Math.atan2(Math.hypot(q.x, q.y, q.z), Math.abs(q.w));
-  const previous = f.rotations[last - 1];
-  const d = q.clone().multiply(previous.clone().invert());
-  const delta = 2 * Math.atan2(Math.hypot(d.x, d.y, d.z), Math.abs(d.w));
-  const speed = delta / (f.duration / last);
-  return angle <= 0.05 * Math.PI / 180 && speed <= 0.01;
-}
-const PHYSICS_DT = 1 / 480;
-// Let the spring integrate farther so it is fully at rest before the handoff.
-const SETTLE_EXTENSION = 2.8;
-
-// Precompute each flight so the motion is identical at any frame rate.
-function simulateFlight(start: THREE.Quaternion, returning: boolean, body: BodyInertia): Flight {
-  let seed = Math.floor(Math.random() * 4294967296) >>> 0;
-  const rand = () => {
-    seed = (seed + 0x6D2B79F5) >>> 0;
-    let t = seed;
-    t = Math.imul(t ^ (t >>> 15), t | 1);
-    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+function createFlight(start: THREE.Quaternion, returning: boolean): Flight {
+  // A random diagonal axis in the screen plane, within 15 degrees of a diagonal.
+  const quadrant = Math.floor(Math.random() * 4);
+  const direction = THREE.MathUtils.degToRad(45 + quadrant * 90 + (Math.random() * 2 - 1) * 15);
+  const degrees = returning ? 12 + Math.random() * 8 : 15 + Math.random() * 10;
+  return {
+    duration: returning ? EXIT_S : ENTER_S,
+    start: start.clone(),
+    axis: new THREE.Vector3(Math.cos(direction), 0, Math.sin(direction)),
+    tilt: THREE.MathUtils.degToRad(degrees),
+    yaw: THREE.MathUtils.degToRad((Math.random() < 0.5 ? -1 : 1) * (1.5 + Math.random() * 1.5))
   };
-
-  const duration = returning ? 1.15 + rand() * 0.15 : 1.25 + rand() * 0.15;
-  const settleTime = duration * SETTLE_AT;
-  const settleDuration = duration - settleTime;
-  const damping = 0.16 + rand() * 0.08;
-  const lateralAngle = rand() * Math.PI * 2;
-  const lateral = new THREE.Vector2(Math.cos(lateralAngle), Math.sin(lateralAngle))
-    .multiplyScalar(returning ? 0.035 + rand() * 0.025 : 0.055 + rand() * 0.035);
-
-  // Comparable angular velocity on all three principal axes, in a random octant.
-  const initial = new THREE.Vector3();
-  const component = () => (rand() < 0.5 ? -1 : 1) * (0.8 + rand() * 0.4);
-  initial.set(component(), component(), component()).normalize();
-  const turns = returning ? 0.22 + rand() * 0.16 : 0.52 + rand() * 0.30;
-  initial.multiplyScalar(turns * Math.PI * 2 * damping / (1 - Math.exp(-damping * settleTime)));
-
-  const [ix, iy, iz] = body.moments;
-  const inverseBasis = body.basis.clone().invert();
-
-  // State: orientation of the principal frame in world space, then principal-frame
-  // angular velocity. The target orientation is the identity keycap orientation.
-  let state = new Float64Array(7);
-  const startPrincipal = start.clone().multiply(body.basis).normalize();
-  state.set([startPrincipal.x, startPrincipal.y, startPrincipal.z, startPrincipal.w,
-    initial.x, initial.y, initial.z]);
-
-  const k1 = new Float64Array(7), k2 = new Float64Array(7);
-  const k3 = new Float64Array(7), k4 = new Float64Array(7);
-  const temp = new Float64Array(7);
-  const target = body.basis.clone();
-  const errorQ = new THREE.Quaternion();
-  const currentQ = new THREE.Quaternion();
-  const currentInv = new THREE.Quaternion();
-  const springError = new THREE.Vector3();
-  const springVelocity = new THREE.Vector3();
-  const settleAngle = rand() * Math.PI * 2;
-  const settleSide = new THREE.Vector3(Math.cos(settleAngle), 0, Math.sin(settleAngle));
-
-  const derivative = (s: Float64Array, t: number, settling: boolean, out: Float64Array) => {
-    const norm = Math.hypot(s[0], s[1], s[2], s[3]);
-    const x = s[0] / norm, y = s[1] / norm, z = s[2] / norm, w = s[3] / norm;
-    const wx = s[4], wy = s[5], wz = s[6];
-
-    out[0] = 0.5 * (w * wx + y * wz - z * wy);
-    out[1] = 0.5 * (w * wy + z * wx - x * wz);
-    out[2] = 0.5 * (w * wz + x * wy - y * wx);
-    out[3] = -0.5 * (x * wx + y * wy + z * wz);
-
-    // Euler's equations: I * d(omega)/dt = (I * omega) × omega.
-    out[4] = (iy - iz) * wy * wz / ix - damping * wx;
-    out[5] = (iz - ix) * wz * wx / iy - damping * wy;
-    out[6] = (ix - iy) * wx * wy / iz - damping * wz;
-
-    if (settling) {
-      // Body-frame error: current^-1 * target, expressed as a rotation vector.
-      // Integrate the spring as an angular acceleration, preserving velocity
-      // across the transition from free flight.
-      errorQ.set(
-        w * target.x - x * target.w - y * target.z + z * target.y,
-        w * target.y - y * target.w - z * target.x + x * target.z,
-        w * target.z - z * target.w - x * target.y + y * target.x,
-        w * target.w + x * target.x + y * target.y + z * target.z
-      );
-      const ex = errorQ.x, ey = errorQ.y, ez = errorQ.z;
-      const len = Math.hypot(ex, ey, ez);
-      const factor = len > 1e-9 ? 2 * Math.atan2(len, errorQ.w) / len : 2;
-      const progress = clamp01((t - settleTime) / settleDuration);
-      const engage = smooth(progress / 0.16);
-      // Increase stiffness smoothly toward the end to bring the key fully to rest.
-      const frequency = (5.4 + 0.8 * smooth(progress)) / settleDuration;
-
-      currentQ.set(x, y, z, w);
-      springError.set(ex * factor, ey * factor, ez * factor).applyQuaternion(currentQ);
-      springVelocity.set(wx, wy, wz).applyQuaternion(currentQ);
-      currentInv.copy(currentQ).invert();
-
-      // Different spring rates and a temporary sideways component make the
-      // settling direction wander. The sideways component fades out before rest.
-      const phase = clamp01((t - settleTime) / (settleDuration * 1.5));
-      const curve = 0.55 * smooth(phase / 0.3) * (1 - smooth((phase - 0.3) / 0.7));
-      springVelocity.set(
-        springAxis(springError.x + springError.y * settleSide.z * curve, springVelocity.x, 1.08),
-        springAxis(springError.y, springVelocity.y, 1.00),
-        springAxis(springError.z - springError.y * settleSide.x * curve, springVelocity.z, 1.14)
-      );
-      springVelocity.applyQuaternion(currentInv);
-      for (let j = 0; j < 3; j++) {
-        const spring = springVelocity.getComponent(j);
-        out[4 + j] = out[4 + j] * (1 - engage) + spring * engage;
-      }
-
-      function springAxis(error: number, velocity: number, multiplier: number) {
-        const f = frequency * multiplier;
-        return f * f * error - 2 * f * velocity;
-      }
-    }
-  };
-
-  const integrate = (t: number, h: number, settling: boolean) => {
-    derivative(state, t, settling, k1);
-    for (let j = 0; j < 7; j++) temp[j] = state[j] + k1[j] * h * 0.5;
-    derivative(temp, t + h * 0.5, settling, k2);
-    for (let j = 0; j < 7; j++) temp[j] = state[j] + k2[j] * h * 0.5;
-    derivative(temp, t + h * 0.5, settling, k3);
-    for (let j = 0; j < 7; j++) temp[j] = state[j] + k3[j] * h;
-    derivative(temp, t + h, settling, k4);
-    for (let j = 0; j < 7; j++) state[j] += h * (k1[j] + 2 * k2[j] + 2 * k3[j] + k4[j]) / 6;
-    const n = Math.hypot(state[0], state[1], state[2], state[3]);
-    state[0] /= n; state[1] /= n; state[2] /= n; state[3] /= n;
-  };
-
-  const times = [0];
-  const keyOrientation = () => new THREE.Quaternion(state[0], state[1], state[2], state[3])
-    .multiply(inverseBasis).normalize();
-  const samples: THREE.Quaternion[] = [start.clone()];
-
-  for (let phase = 0; phase < 2; phase++) {
-    const settling = phase === 1;
-    const begin = settling ? settleTime : 0;
-    const end = settling ? settleTime + settleDuration * SETTLE_EXTENSION : settleTime;
-    const count = Math.ceil((end - begin) / PHYSICS_DT - 1e-9);
-    if (settling) {
-      // Choose the shortest path if it agrees with the current momentum.
-      // Near a half-turn, continue forward instead of abruptly reversing.
-      const current = new THREE.Quaternion(state[0], state[1], state[2], state[3]);
-      if (current.dot(target) < 0) {
-        for (let j = 0; j < 4; j++) state[j] = -state[j];
-        current.set(state[0], state[1], state[2], state[3]);
-      }
-      const initialError = current.clone().invert().multiply(target);
-      const momentum = initialError.x * state[4] + initialError.y * state[5] + initialError.z * state[6];
-      const initialAngle = 2 * Math.atan2(
-        Math.hypot(initialError.x, initialError.y, initialError.z), Math.max(0, initialError.w)
-      );
-      if (momentum < 0 && Math.PI * 2 - initialAngle < Math.PI * 1.3) {
-        for (let j = 0; j < 4; j++) state[j] = -state[j];
-      }
-    }
-    for (let i = 0; i < count; i++) {
-      const t = begin + i * PHYSICS_DT;
-      const next = Math.min(end, begin + (i + 1) * PHYSICS_DT);
-      integrate(t, next - t, settling);
-      times.push(next);
-      samples.push(keyOrientation());
-    }
-  }
-
-  const steps = 240;
-  const rotations: THREE.Quaternion[] = [];
-  let cursor = 0;
-  for (let i = 0; i <= steps; i++) {
-    let t = i / steps * duration;
-    if (t > settleTime) {
-      const v = clamp01((t - settleTime) / settleDuration);
-      // Starts at normal speed, preserving the free-flight angular velocity.
-      t = settleTime + settleDuration * (v + (SETTLE_EXTENSION - 1) * v * v * v);
-    }
-    while (cursor < times.length - 2 && times[cursor + 1] < t) cursor++;
-    const alpha = clamp01((t - times[cursor]) / (times[cursor + 1] - times[cursor]));
-    rotations.push(samples[cursor].clone().slerp(samples[cursor + 1], alpha).normalize());
-  }
-
-  // Preserve the integrated final orientation; the spring itself has converged.
-  return { duration, rotations, lateral, lift: 0.45 + rand() * 0.35 };
-}
-
-function createFlight(start: THREE.Quaternion, returning: boolean, body: BodyInertia): Flight {
-  let flight = simulateFlight(start, returning, body);
-  for (let attempt = 0; attempt < 8 && !flightConverged(flight); attempt++) {
-    flight = simulateFlight(start, returning, body);
-  }
-  return flight;
 }
 
 const clamp = (v: number, a: number, b: number) => Math.max(a, Math.min(b, v));
@@ -454,7 +170,6 @@ export function createInspectMode(host: InspectHost) {
   }
 
   let flight: Flight | null = null;
-  const bodyInertia = computeInertia(geo);
   const identityQ = new THREE.Quaternion();
 
   function open(p: Placement) {
@@ -466,7 +181,7 @@ export function createInspectMode(host: InspectHost) {
     userScale = 1;
     qUser.identity();
     inertiaSpeed = 0;
-    flight = createFlight(identityQ, false, bodyInertia);
+    flight = createFlight(identityQ, false);
     const st = host.keyStyle(p.key);
     styleArr.set(st);
     styleAttr.needsUpdate = true;
@@ -486,7 +201,7 @@ export function createInspectMode(host: InspectHost) {
     inertiaSpeed = 0;
     returnPosition.copy(pivot.position);
     returnScale = pivot.scale.x;
-    flight = createFlight(pivot.quaternion.clone(), true, bodyInertia);
+    flight = createFlight(pivot.quaternion.clone(), true);
     closeBtn.style.opacity = "0";
     closeBtn.style.pointerEvents = "none";
     host.requestRender();
@@ -524,10 +239,21 @@ export function createInspectMode(host: InspectHost) {
   }
   const corner = new THREE.Vector3();
 
+  const liftTilt = new THREE.Quaternion();
+  const liftYaw = new THREE.Quaternion();
+
   function sampleFlight(f: Flight, u: number, out: THREE.Quaternion) {
-    const x = clamp(u, 0, 1) * (f.rotations.length - 1);
-    const i = Math.min(Math.floor(x), f.rotations.length - 2);
-    return out.copy(f.rotations[i]).slerp(f.rotations[i + 1], x - i).normalize();
+    const t = clamp(u, 0, 1);
+    if (t >= 1) return out.identity();
+    if (t <= 0) return out.copy(f.start);
+
+    // Tilt gently to one diagonal and return to level, with zero angular
+    // velocity at both ends.
+    const bump = Math.sin(Math.PI * t) ** 2;
+    liftTilt.setFromAxisAngle(f.axis, f.tilt * bump);
+    liftYaw.setFromAxisAngle(YAW_AXIS, f.yaw * bump * Math.cos(Math.PI * t));
+    return out.copy(f.start).slerp(identityQ, smooth(t))
+      .premultiply(liftTilt).premultiply(liftYaw).normalize();
   }
 
   // Keep the rotating key inside the viewport without jumping at the start,
@@ -573,14 +299,7 @@ export function createInspectMode(host: InspectHost) {
     if (flight && mode === "entering") {
       const t = clamp(u, 0, 1);
       const e = easeOut(t);
-      const v = host.view();
-      const screenW = v.h * window.innerWidth / Math.max(window.innerHeight, 1);
-      const arc = Math.sin(Math.PI * t);
-      const curve = arc * (1 - t) * 2.2;
       pivot.position.lerpVectors(slot, centre, e);
-      pivot.position.x += flight.lateral.x * Math.min(screenW, v.h) * curve;
-      pivot.position.z -= flight.lateral.y * Math.min(screenW, v.h) * curve;
-      pivot.position.y += arc * arc * flight.lift;
       pivot.scale.setScalar(1 + (targetScale * userScale - 1) * e);
       sampleFlight(flight, t, pivot.quaternion);
       containFlight(smooth(t / 0.22) * (1 - smooth((t - 0.85) / 0.15)));
@@ -588,14 +307,8 @@ export function createInspectMode(host: InspectHost) {
     }
     if (flight && mode === "exiting") {
       const t = clamp(1 - u, 0, 1);
-      const e = easeInOut(t);
-      const v = host.view();
-      const screenW = v.h * window.innerWidth / Math.max(window.innerHeight, 1);
-      const arc = Math.sin(Math.PI * t);
+      const e = easeOut(t);
       pivot.position.lerpVectors(returnPosition, slot, e);
-      pivot.position.x += flight.lateral.x * Math.min(screenW, v.h) * arc * arc;
-      pivot.position.z -= flight.lateral.y * Math.min(screenW, v.h) * arc * arc;
-      pivot.position.y += arc * arc * flight.lift * 0.7;
       pivot.scale.setScalar(returnScale + (1 - returnScale) * e);
       sampleFlight(flight, t, pivot.quaternion);
       containFlight(smooth(t / 0.15) * (1 - smooth((t - 0.78) / 0.22)));
@@ -617,8 +330,7 @@ export function createInspectMode(host: InspectHost) {
     if (mode === "entering") {
       animT += dt;
       const u = clamp(animT / (flight?.duration ?? ENTER_S), 0, 1);
-      fade = clamp(animT / FADE_S, 0, 1);
-      fade = fade * fade * (3 - 2 * fade);
+      fade = smooth(u);
       pose(u);
       if (u >= 1) {
         // Transfer the actual final animated transform to the orbit controls.
@@ -637,9 +349,8 @@ export function createInspectMode(host: InspectHost) {
       animT += dt;
       const exitDuration = flight?.duration ?? EXIT_S;
       const u = clamp(animT / exitDuration, 0, 1);
-      // lighting and wall return during the second half, when the key faces up again
-      const f = clamp((animT - (exitDuration - FADE_S - 0.15)) / FADE_S, 0, 1);
-      fade = 1 - f * f * (3 - 2 * f);
+      // Fade and lighting return together with the key.
+      fade = 1 - smooth(u);
       pose(1 - u);
       if (u >= 1) {
         mode = "wall";
