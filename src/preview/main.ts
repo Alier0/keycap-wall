@@ -361,7 +361,7 @@ function animate(now: number) {
 
   governQuality(frameMs, moving);
 
-  if (moving || pointers.size > 0 || inspectBusy) {
+  if (moving || pointers.size > 0 || inspectBusy || (inspect !== null && inspect.mode() === "inspect")) {
     requestAnimationFrame(animate);
   } else {
     loopRunning = false;

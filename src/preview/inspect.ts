@@ -177,6 +177,125 @@ export function createInspectMode(host: InspectHost) {
     return want / 1.815;
   }
 
+  // Additive floating layer on top of the lift result and the user's orbit.
+  let idleTime = 0;
+  let idleAmount = 0;
+  let idleVelocity = 0;
+  let idleAcceleration = 0;
+  let idleTarget = 1;
+  let idleFadeTime = 0;
+  let idleFadeDuration = 1;
+  let idleCoefficients = [0, 0, 0, 0, 0, 0];
+  let idleSuppressed = false;
+  let idleWait = 0;
+  let idlePhases = [0, 0, 0, 0, 0];
+  const idleRotation = new THREE.Quaternion();
+  const idleCamera = new THREE.Quaternion();
+  const idleAxis = new THREE.Vector3();
+  const idleUp = new THREE.Vector3();
+  let idleBob = 0;
+
+  function setIdleTarget(target: number, duration: number) {
+    idleTarget = target;
+    idleFadeTime = 0;
+    idleFadeDuration = duration;
+    // Quintic Hermite transition preserves both velocity and acceleration
+    // when a gesture interrupts an ongoing fade.
+    const c0 = idleAmount;
+    const c1 = idleVelocity * duration;
+    const c2 = 0.5 * idleAcceleration * duration * duration;
+    const r0 = target - c0 - c1 - c2;
+    const r1 = -c1 - 2 * c2;
+    const r2 = -2 * c2;
+    idleCoefficients = [
+      c0, c1, c2,
+      10 * r0 - 4 * r1 + 0.5 * r2,
+      -15 * r0 + 7 * r1 - r2,
+      6 * r0 - 3 * r1 + 0.5 * r2
+    ];
+  }
+
+  function resetIdle() {
+    idleTime = 0;
+    idleAmount = 0;
+    idleVelocity = 0;
+    idleAcceleration = 0;
+    idleSuppressed = false;
+    idleWait = 0;
+    idlePhases = Array.from({ length: 5 }, () => Math.random() * Math.PI * 2);
+    idleRotation.identity();
+    idleBob = 0;
+    setIdleTarget(1, 1.2);
+  }
+
+  function suppressIdle() {
+    if (!idleSuppressed) setIdleTarget(0, 0.3);
+    idleSuppressed = true;
+    idleWait = 0;
+  }
+
+  function idleNoise(t: number, seed: number) {
+    const i = Math.floor(t);
+    const f = t - i;
+    const value = (n: number) => {
+      const x = Math.sin(n * 127.1 + seed * 311.7) * 43758.5453;
+      return (x - Math.floor(x)) * 2 - 1;
+    };
+    const e = f * f * f * (f * (f * 6 - 15) + 10);
+    return value(i) + (value(i + 1) - value(i)) * e;
+  }
+
+  function updateIdle(dt: number) {
+    const interaction = dragging || pts.size > 0 || inertiaSpeed > 0.01;
+    if (idleSuppressed) {
+      if (interaction) idleWait = 0;
+      else idleWait += dt;
+      if (idleWait >= 1 && idleFadeTime >= idleFadeDuration) {
+        idleSuppressed = false;
+        idleWait = 0;
+        setIdleTarget(1, 1);
+      }
+    }
+
+    if (idleFadeTime < idleFadeDuration) {
+      idleFadeTime = Math.min(idleFadeDuration, idleFadeTime + dt);
+      if (idleFadeTime >= idleFadeDuration) {
+        idleAmount = idleTarget;
+        idleVelocity = 0;
+        idleAcceleration = 0;
+      } else {
+        const t = idleFadeTime / idleFadeDuration;
+        const [c0, c1, c2, c3, c4, c5] = idleCoefficients;
+        idleAmount = c0 + t * (c1 + t * (c2 + t * (c3 + t * (c4 + t * c5))));
+        idleVelocity = (c1 + t * (2 * c2 + t * (3 * c3 + t * (4 * c4 + t * 5 * c5)))) / idleFadeDuration;
+        idleAcceleration = (2 * c2 + t * (6 * c3 + t * (12 * c4 + t * 20 * c5))) / (idleFadeDuration * idleFadeDuration);
+      }
+    }
+
+    idleTime += dt;
+    const wave = (period: number, phase: number) => Math.sin(Math.PI * 2 * idleTime / period + phase);
+    const degrees = Math.PI / 180;
+    camera.getWorldQuaternion(idleCamera);
+    idleUp.set(0, 1, 0).applyQuaternion(idleCamera);
+
+    // Irrational period ratios and smooth noise prevent a visible repeating cycle.
+    const tiltX = 2.35 * wave(5.17, idlePhases[0])
+      + 0.65 * wave(5.17 * Math.sqrt(2), idlePhases[1])
+      + 0.5 * idleNoise(idleTime / 2.73, idlePhases[2] + 1);
+    const tiltY = 1.95 * wave(5.17 * Math.sqrt(3) / 1.4, idlePhases[2])
+      + 0.6 * wave(5.17 * Math.sqrt(5), idlePhases[3])
+      + 0.5 * idleNoise(idleTime / 3.19, idlePhases[4] + 7);
+    idleAxis.set(tiltX * degrees, 0, -tiltY * degrees).applyQuaternion(idleCamera).multiplyScalar(idleAmount);
+    const angle = idleAxis.length();
+    if (angle > 1e-10) idleRotation.setFromAxisAngle(idleAxis.divideScalar(angle), angle);
+    else idleRotation.identity();
+
+    const bobWave = 0.85 * Math.sin(Math.PI * 2 * idleTime / 3.6 + idlePhases[3])
+      + 0.15 * idleNoise(idleTime / 2.31, idlePhases[3] + 3);
+    // 0.48 mm at key scale; one world unit = 10 mm. Screen vertical is camera up.
+    idleBob = 0.048 * bobWave * idleAmount;
+  }
+
   let flight: Flight | null = null;
   const identityQ = new THREE.Quaternion();
 
@@ -189,6 +308,7 @@ export function createInspectMode(host: InspectHost) {
     userScale = 1;
     qUser.identity();
     inertiaSpeed = 0;
+    resetIdle();
     flight = createFlight(identityQ, false);
     const st = host.keyStyle(p.key);
     styleArr.set(st);
@@ -207,9 +327,11 @@ export function createInspectMode(host: InspectHost) {
     mode = "exiting";
     animT = 0;
     inertiaSpeed = 0;
+    // Bake the entire displayed pose, including floating, into the return start.
     returnPosition.copy(pivot.position);
     returnScale = pivot.scale.x;
     flight = createFlight(pivot.quaternion.clone(), true);
+    resetIdle();
     closeBtn.style.opacity = "0";
     closeBtn.style.pointerEvents = "none";
     host.requestRender();
@@ -328,6 +450,10 @@ export function createInspectMode(host: InspectHost) {
       pivot.position.copy(restPosition);
       pivot.scale.copy(restScale).multiplyScalar(userScale / restUserScale);
       pivot.quaternion.copy(qUser);
+      if (idleAmount > 0) {
+        pivot.position.addScaledVector(idleUp, idleBob * pivot.scale.x);
+        pivot.quaternion.premultiply(idleRotation).normalize();
+      }
       return;
     }
     pivot.position.copy(u < 0.5 ? slot : centre);
@@ -350,6 +476,7 @@ export function createInspectMode(host: InspectHost) {
         restUserScale = userScale;
         inertiaSpeed = 0;
         lastRotSpeed = 0;
+        resetIdle();
         mode = "inspect";
         fade = 1;
         closeBtn.style.opacity = "1";
@@ -379,6 +506,7 @@ export function createInspectMode(host: InspectHost) {
         qUser.premultiply(qTmp);
         inertiaSpeed *= Math.exp(-dt * 2.6);
       } else if (!dragging) inertiaSpeed = 0;
+      updateIdle(dt);
       pose(1);
     }
     applyWallFade();
@@ -401,6 +529,7 @@ export function createInspectMode(host: InspectHost) {
     }
     if (mode !== "inspect") return true;
     if (pts.size === 1) {
+      idleWait = 0;
       dragging = true;
       inertiaSpeed = 0;
       lastX = e.clientX; lastY = e.clientY; lastMoveT = performance.now();
@@ -408,6 +537,7 @@ export function createInspectMode(host: InspectHost) {
       lastRotSpeed = 0;
     } else if (pts.size === 2) {
       multi = true;
+      suppressIdle();
       const a = Array.from(pts.values());
       pinchDist = Math.hypot(a[0].x - a[1].x, a[0].y - a[1].y);
     }
@@ -426,6 +556,7 @@ export function createInspectMode(host: InspectHost) {
     if (mode !== "inspect") return true;
     if (Math.hypot(e.clientX - downX, e.clientY - downY) > TAP_PX) moved = true;
     if (pts.size === 2) {
+      suppressIdle();
       const a = Array.from(pts.values());
       const d = Math.hypot(a[0].x - a[1].x, a[0].y - a[1].y);
       if (pinchDist > 8 && d > 8) userScale = clamp(userScale * (d / pinchDist), 0.7, 1.6);
@@ -441,6 +572,7 @@ export function createInspectMode(host: InspectHost) {
       const now = performance.now();
       const dtm = Math.max(now - lastMoveT, 1) / 1000;
       if (distance > 0) {
+        suppressIdle();
         // Horizontal drag -> camera up; vertical drag -> camera right.
         // Premultiplication applies both in fixed world/camera space.
         lastRotAxis.copy(camUp).multiplyScalar(dx).addScaledVector(camRight, dy).normalize();
@@ -474,6 +606,8 @@ export function createInspectMode(host: InspectHost) {
         inertiaAxis.copy(lastRotAxis);
         inertiaSpeed = Math.min(lastRotSpeed, 14);
       }
+      if (inertiaSpeed > 0.01) suppressIdle();
+      idleWait = 0;
       if (mode === "inspect" && isTap && !hitsInspected(e.clientX, e.clientY)) close();
     } else if (pts.size === 1) {
       const a = Array.from(pts.values())[0];
