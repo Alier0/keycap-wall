@@ -30,8 +30,8 @@ export interface InspectHost {
   keyStyle: (key: number) => [number, number, number, number];
 }
 
-const ENTER_S = 0.85;
-const EXIT_S = 0.85;
+const ENTER_S = 0.5;
+const EXIT_S = 0.5;
 const TAP_PX = 10;
 const TAP_MS = 450;
 
