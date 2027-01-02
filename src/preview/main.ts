@@ -109,7 +109,8 @@ let zoomGesture = false;
 let wallGesture = false;
 let pinched = false;
 let wallNeedsSnap = false;
-let secondaryPending = false;
+let interruptedSnap = false;
+let deferredZoomOnly = false;
 let wheelTimer: number | undefined;
 
 function rubberBand(n: number) {
@@ -130,34 +131,37 @@ function primaryTarget(cam: number, n: number) {
 }
 
 function secondaryTarget(cam: number, n: number) {
-  // Align the top edge in portrait, or the left edge in landscape.
+  // Initial alignment: top edge in portrait, left edge in landscape.
   const height = heightFor(n);
   const span = isPortrait() ? height : height * aspectRatio();
   const phase = (span - KEY_GAP) / 2;
   return Math.round((cam - phase) / PITCH) * PITCH + phase;
 }
 
-function axisSnap(axis: Axis, n: number): AxisSnap {
-  const from = axis === "x" ? camX : camZ;
-  const primary = (axis === "x") === isPortrait();
-  const to = primary ? primaryTarget(from, n) : secondaryTarget(from, n);
-  return { from, to, elapsed: 0 };
-}
-
-function setAxisSnap(axis: Axis, n: number) {
-  const snap = axisSnap(axis, n);
-  if (axis === "x") {
-    velX = 0;
-    snapX = snap;
+function setPrimarySnap(n: number) {
+  velX = 0;
+  velZ = 0;
+  snapX = null;
+  snapZ = null;
+  if (isPortrait()) {
+    snapX = { from: camX, to: primaryTarget(camX, n), elapsed: 0 };
   } else {
-    velZ = 0;
-    snapZ = snap;
+    snapZ = { from: camZ, to: primaryTarget(camZ, n), elapsed: 0 };
   }
 }
 
 function clearWheelTimer() {
   if (wheelTimer !== undefined) window.clearTimeout(wheelTimer);
   wheelTimer = undefined;
+}
+
+function roundKeys(n: number) {
+  return clamp(Math.round(n), MIN_KEYS, MAX_KEYS);
+}
+
+function settleZoom(target: number) {
+  targetKeyCount = target;
+  zoomSnap = { from: keyCount, to: target, elapsed: 0 };
 }
 
 function snapWall() {
@@ -167,17 +171,12 @@ function snapWall() {
     wallNeedsSnap = true;
     return;
   }
-  const n = clamp(Math.round(keyCount), MIN_KEYS, MAX_KEYS);
-  // Choose the nearest integer from the current gesture, even if the displayed
-  // zoom is still following it.
-  const target = clamp(Math.round(zoomGesture || wheelZooming ? targetKeyCount : n), MIN_KEYS, MAX_KEYS);
+  // Use the gesture's target even if the displayed zoom is still following it.
+  const target = roundKeys(zoomGesture || wheelZooming ? targetKeyCount : keyCount);
   zoomGesture = false;
   wheelZooming = false;
-  targetKeyCount = target;
-  zoomSnap = { from: keyCount, to: target, elapsed: 0 };
-  const primary: Axis = isPortrait() ? "x" : "z";
-  setAxisSnap(primary, target);
-  secondaryPending = true;
+  settleZoom(target);
+  setPrimarySnap(target);
   wallNeedsSnap = false;
   requestRender();
 }
@@ -188,10 +187,9 @@ function interruptWallSnap() {
   snapX = null;
   snapZ = null;
   zoomSnap = null;
-  secondaryPending = false;
   targetKeyCount = keyCount;
   zoomInput = inverseRubberBand(keyCount);
-  wallNeedsSnap = true;
+  wallNeedsSnap = false;
 }
 
 function changeZoom(factor: number) {
@@ -201,6 +199,7 @@ function changeZoom(factor: number) {
     velZ = 0;
   }
   clearWheelTimer();
+  deferredZoomOnly = false;
   zoomInput = clamp(zoomInput * factor, 1, 15);
   targetKeyCount = rubberBand(zoomInput);
 }
@@ -220,19 +219,28 @@ const onPointerDown = (e: PointerEvent) => {
   velZ = 0;
   clearWheelTimer();
   wallGesture = true;
-  const unsettled = snapX !== null || snapZ !== null || zoomSnap !== null || secondaryPending || wheelZooming;
   if (pointers.size === 1) {
-    interruptWallSnap();
-    wallNeedsSnap = unsettled;
+    interruptedSnap = snapX !== null || snapZ !== null || zoomSnap !== null || wheelZooming;
+    snapX = null;
+    snapZ = null;
+    // A pan cancels positional alignment, while an unfinished zoom still
+    // settles on an integer number of keys.
+    if (wheelZooming) {
+      wheelZooming = false;
+      settleZoom(roundKeys(targetKeyCount));
+    }
+    if (!zoomSnap) {
+      targetKeyCount = keyCount;
+      zoomInput = inverseRubberBand(keyCount);
+    }
   }
-  wheelZooming = false;
   if (pointers.size === 2) {
     if (!zoomGesture) {
       interruptWallSnap();
       zoomGesture = true;
     }
     pinched = true;
-    wallNeedsSnap = true;
+    interruptedSnap = false;
     const pts = Array.from(pointers.values());
     lastPinchDist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
   }
@@ -251,6 +259,11 @@ const onPointerMove = (e: PointerEvent) => {
     const wpp = viewHeight / Math.max(window.innerHeight, 1);
     const moveX = -dx * wpp;
     const moveZ = -dy * wpp;
+    if (dx !== 0 || dy !== 0) {
+      snapX = null;
+      snapZ = null;
+      interruptedSnap = false;
+    }
     camX += moveX;
     camZ += moveZ;
     if (pinched) {
@@ -260,7 +273,6 @@ const onPointerMove = (e: PointerEvent) => {
       velX = moveX * 52;
       velZ = moveZ * 52;
     }
-    wallNeedsSnap = true;
   } else if (pointers.size === 2) {
     pointers.set(e.pointerId, cur);
     const pts = Array.from(pointers.values());
@@ -296,16 +308,27 @@ const onPointerUp = (e: PointerEvent) => {
   pointers.delete(e.pointerId);
   if (pointers.size < 2) lastPinchDist = 0;
 
-  // If a tap opens inspect mode after interrupting a wall snap, finish the
-  // alignment only after inspect mode returns, keeping the tapped key stable.
   if (inspect) inspect.onUp(e);
 
   if (pointers.size === 0) {
     canvas.classList.remove("dragging");
     if (wallGesture) {
-      if (wallNeedsSnap || zoomGesture) snapWall();
+      if (zoomGesture) {
+        snapWall();
+      } else if (inspect && inspect.active() && zoomSnap) {
+        // Keep the tapped view stable during inspection. Finish the zoom
+        // alignment if the tap itself interrupted that alignment.
+        zoomSnap = null;
+        if (interruptedSnap) {
+          wallNeedsSnap = true;
+        } else {
+          deferredZoomOnly = true;
+        }
+        targetKeyCount = keyCount;
+      }
       wallGesture = false;
       pinched = false;
+      interruptedSnap = false;
     }
   }
   requestRender();
@@ -319,7 +342,6 @@ const onWheel = (e: WheelEvent) => {
   const factor = Math.exp(clamp(e.deltaY * unit * 0.0011, -1, 1));
   changeZoom(factor);
   wheelZooming = true;
-  wallNeedsSnap = true;
   wheelTimer = window.setTimeout(() => {
     wheelTimer = undefined;
     snapWall();
@@ -339,23 +361,20 @@ window.addEventListener("resize", () => {
   pixelRatio = movingNow ? Math.max(motionFloor(), Math.min(pixelRatio, motionDpr())) : idleDpr();
   renderer.setPixelRatio(pixelRatio);
   renderer.setSize(window.innerWidth, window.innerHeight, false);
-  velX = 0;
-  velZ = 0;
   clearWheelTimer();
 
-  const n = clamp(Math.round(zoomSnap ? zoomSnap.to : zoomGesture || wheelZooming ? targetKeyCount : keyCount), MIN_KEYS, MAX_KEYS);
+  const n = roundKeys(zoomSnap ? zoomSnap.to : zoomGesture || wheelZooming ? targetKeyCount : keyCount);
   keyCount = n;
   targetKeyCount = n;
   zoomInput = n;
   zoomSnap = null;
   zoomGesture = pointers.size >= 2 && wallGesture;
   wheelZooming = false;
+  deferredZoomOnly = false;
   viewHeight = heightFor(n);
   targetViewHeight = viewHeight;
-  snapX = axisSnap("x", n);
-  snapZ = axisSnap("z", n);
-  secondaryPending = false;
-  wallNeedsSnap = pointers.size > 0;
+  setPrimarySnap(n);
+  wallNeedsSnap = false;
   if (inspect && inspect.active()) {
     finishWallSnap();
   }
@@ -440,9 +459,11 @@ function animate(now: number) {
   const easeOutSnap = (t: number) => 1 - Math.pow(1 - Math.min(t, 1), 3);
   const snapDt = Math.max(0, frameMs * 0.001);
 
-  if (wallNeedsSnap && !wallGesture && pointers.size === 0 && !wheelZooming &&
+  if ((wallNeedsSnap || deferredZoomOnly) && !wallGesture && pointers.size === 0 && !wheelZooming &&
       !(inspect && inspect.active()) && !zoomSnap && !snapX && !snapZ) {
-    snapWall();
+    if (wallNeedsSnap) snapWall();
+    else settleZoom(roundKeys(keyCount));
+    deferredZoomOnly = false;
   }
 
   if (pointers.size === 0) {
@@ -451,7 +472,7 @@ function animate(now: number) {
     const damp = Math.exp(-dt * 5.8);
     velX *= damp;
     velZ *= damp;
-    if (Math.hypot(velX, velZ) < (secondaryPending ? 0.15 : 0.002)) {
+    if (Math.hypot(velX, velZ) < 0.002) {
       velX = 0;
       velZ = 0;
     }
@@ -465,12 +486,6 @@ function animate(now: number) {
   } else if (zoomGesture || wheelZooming) {
     keyCount += (targetKeyCount - keyCount) * (1 - Math.exp(-Math.max(0, dt) * 22));
     if (Math.abs(targetKeyCount - keyCount) < 0.0005) keyCount = targetKeyCount;
-  }
-
-  if (secondaryPending && pointers.size === 0 && velX === 0 && velZ === 0) {
-    const secondary: Axis = isPortrait() ? "z" : "x";
-    setAxisSnap(secondary, targetKeyCount);
-    secondaryPending = false;
   }
 
   if (snapX) {
@@ -510,7 +525,6 @@ function animate(now: number) {
     zoomSnap !== null ||
     snapX !== null ||
     snapZ !== null ||
-    secondaryPending ||
     inspectBusy;
 
   if (moving) {
