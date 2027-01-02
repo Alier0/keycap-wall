@@ -35,7 +35,43 @@ const EXIT_S = 0.5;
 const TAP_PX = 10;
 const TAP_MS = 450;
 
-const easeOut = (t: number) => 1 - Math.pow(1 - t, 3);
+// Ease in and out: velocity is proportional to t²(1 - t)³, peaking early
+// enough to leave a long, gentle settling tail.
+const easeFlight = (t: number) => {
+  const x = clamp01(t);
+  return x * x * x * (20 + x * (-45 + x * (36 - 10 * x)));
+};
+
+const TILT_PEAK = 0.36;
+const TILT_DAMPING = 5;
+
+// Endpoint correction makes the critically damped tail land exactly at zero
+// with zero velocity and acceleration at the end of the fixed duration.
+const tiltSpring = (s: number) => (1 + TILT_DAMPING * s) * Math.exp(-TILT_DAMPING * s);
+const springEnd = tiltSpring(1);
+const springEndVelocity = -(TILT_DAMPING ** 2) * Math.exp(-TILT_DAMPING);
+const springEndAcceleration = -(TILT_DAMPING ** 2) * Math.exp(-TILT_DAMPING) * (1 - TILT_DAMPING);
+const springCorrection = [
+  10 * springEnd - 4 * springEndVelocity + 0.5 * springEndAcceleration,
+  -15 * springEnd + 7 * springEndVelocity - springEndAcceleration,
+  6 * springEnd - 3 * springEndVelocity + 0.5 * springEndAcceleration
+];
+const peakAcceleration = -(TILT_DAMPING ** 2) * (TILT_PEAK / (1 - TILT_PEAK)) ** 2;
+const tiltRise = [
+  10 + 0.5 * peakAcceleration,
+  -15 - peakAcceleration,
+  6 + 0.5 * peakAcceleration
+];
+
+function flightTilt(t: number) {
+  if (t <= 0 || t >= 1) return 0;
+  if (t <= TILT_PEAK) {
+    const x = t / TILT_PEAK;
+    return x ** 3 * (tiltRise[0] + x * (tiltRise[1] + x * tiltRise[2]));
+  }
+  const s = (t - TILT_PEAK) / (1 - TILT_PEAK);
+  return tiltSpring(s) - s ** 3 * (springCorrection[0] + s * (springCorrection[1] + s * springCorrection[2]));
+}
 const smooth = (t: number) => {
   const x = clamp01(t);
   return x * x * (3 - 2 * x);
@@ -189,6 +225,9 @@ export function createInspectMode(host: InspectHost) {
   let idleSuppressed = false;
   let idleWait = 0;
   let idlePhases = [0, 0, 0, 0, 0];
+  let idleBobPhase = 0;
+  const idleBias = new THREE.Vector3();
+  let idleBobBias = 0;
   const idleRotation = new THREE.Quaternion();
   const idleCamera = new THREE.Quaternion();
   const idleAxis = new THREE.Vector3();
@@ -223,6 +262,9 @@ export function createInspectMode(host: InspectHost) {
     idleSuppressed = false;
     idleWait = 0;
     idlePhases = Array.from({ length: 5 }, () => Math.random() * Math.PI * 2);
+    idleBobPhase = idlePhases[3];
+    idleBias.set(0, 0, 0);
+    idleBobBias = 0;
     idleRotation.identity();
     idleBob = 0;
     setIdleTarget(1, 1.2);
@@ -273,31 +315,136 @@ export function createInspectMode(host: InspectHost) {
     }
 
     idleTime += dt;
-    const wave = (period: number, phase: number) => Math.sin(Math.PI * 2 * idleTime / period + phase);
-    const degrees = Math.PI / 180;
-    camera.getWorldQuaternion(idleCamera);
-    idleUp.set(0, 1, 0).applyQuaternion(idleCamera);
+    renderIdle();
+  }
 
+  const rawIdleRotation = new THREE.Vector3();
+
+  function rawIdle(time: number, out: THREE.Vector3) {
+    const wave = (period: number, phase: number) => Math.sin(Math.PI * 2 * time / period + phase);
+    const degrees = Math.PI / 180;
     // Irrational period ratios and smooth noise prevent a visible repeating cycle.
     const tiltX = 2.35 * wave(5.17, idlePhases[0])
       + 0.65 * wave(5.17 * Math.sqrt(2), idlePhases[1])
-      + 0.5 * idleNoise(idleTime / 2.73, idlePhases[2] + 1);
+      + 0.5 * idleNoise(time / 2.73, idlePhases[2] + 1);
     const tiltY = 1.95 * wave(5.17 * Math.sqrt(3) / 1.4, idlePhases[2])
       + 0.6 * wave(5.17 * Math.sqrt(5), idlePhases[3])
-      + 0.5 * idleNoise(idleTime / 3.19, idlePhases[4] + 7);
-    idleAxis.set(tiltX * degrees, 0, -tiltY * degrees).applyQuaternion(idleCamera).multiplyScalar(idleAmount);
+      + 0.5 * idleNoise(time / 3.19, idlePhases[4] + 7);
+    out.set(tiltX * degrees, 0, -tiltY * degrees);
+    const bobWave = 0.85 * Math.sin(Math.PI * 2 * time / 3.6 + idleBobPhase)
+      + 0.15 * idleNoise(time / 2.31, idlePhases[3] + 3);
+    // 0.48 mm at key scale; one world unit = 10 mm. Screen vertical is camera up.
+    return 0.048 * bobWave;
+  }
+
+  function renderIdle() {
+    camera.getWorldQuaternion(idleCamera);
+    idleUp.set(0, 1, 0).applyQuaternion(idleCamera);
+    const bob = rawIdle(idleTime, rawIdleRotation);
+    idleAxis.copy(rawIdleRotation).sub(idleBias).applyQuaternion(idleCamera).multiplyScalar(idleAmount);
     const angle = idleAxis.length();
     if (angle > 1e-10) idleRotation.setFromAxisAngle(idleAxis.divideScalar(angle), angle);
     else idleRotation.identity();
+    idleBob = (bob - idleBobBias) * idleAmount;
+  }
 
-    const bobWave = 0.85 * Math.sin(Math.PI * 2 * idleTime / 3.6 + idlePhases[3])
-      + 0.15 * idleNoise(idleTime / 2.31, idlePhases[3] + 3);
-    // 0.48 mm at key scale; one world unit = 10 mm. Screen vertical is camera up.
-    idleBob = 0.048 * bobWave * idleAmount;
+  // Align the idle motion at the handoff with the incoming lift, avoiding
+  // cancellation between the two layers.
+  function prepareEntryIdle(f: Flight) {
+    const end = f.duration;
+    camera.getWorldQuaternion(idleCamera);
+    idleUp.set(0, 1, 0).applyQuaternion(idleCamera);
+    const travel = new THREE.Vector3().subVectors(centre, slot);
+    const bobSign = travel.dot(idleUp) >= 0 ? 1 : -1;
+    const returningTilt = f.axis.clone().negate().applyQuaternion(idleCamera.clone().invert());
+    const xSign = returningTilt.x >= 0 ? 1 : -1;
+    const ySign = -returningTilt.z >= 0 ? 1 : -1;
+    const phase = (period: number, sign: number) =>
+      (sign >= 0 ? 0 : Math.PI) - Math.PI * 2 * end / period;
+    idlePhases = [
+      phase(5.17, xSign),
+      phase(5.17 * Math.sqrt(2), xSign),
+      phase(5.17 * Math.sqrt(3) / 1.4, ySign),
+      phase(5.17 * Math.sqrt(5), ySign),
+      Math.random() * Math.PI * 2
+    ];
+    idleBobPhase = phase(3.6, bobSign);
+    // Start the overlapping layer close to the middle of its floating range.
+    const bob = rawIdle(end, rawIdleRotation);
+    idleBias.copy(rawIdleRotation).multiplyScalar(0.5);
+    idleBobBias = bob * 0.5;
+  }
+
+  function entryIdle(time: number) {
+    const duration = flight?.duration ?? ENTER_S;
+    const x = clamp01((time / duration - 0.55) / 0.45);
+    idleTime = time;
+    idleAmount = x * x * x * (x * (x * 6 - 15) + 10);
+    idleVelocity = 30 * x * x * (1 - x) * (1 - x) / (0.45 * duration);
+    idleAcceleration = 0;
+    if (x >= 1) {
+      idleAmount = 1;
+      idleVelocity = 0;
+    }
+    renderIdle();
   }
 
   let flight: Flight | null = null;
   const identityQ = new THREE.Quaternion();
+  const returnLinearVelocity = new THREE.Vector3();
+  const returnAngularVelocity = new THREE.Vector3();
+  const entryBasePosition = new THREE.Vector3();
+  const entryBaseScale = new THREE.Vector3();
+  const returnCorrection = new THREE.Quaternion();
+
+  function captureReturnVelocity() {
+    returnLinearVelocity.set(0, 0, 0);
+    returnAngularVelocity.set(0, 0, 0);
+    if (idleAmount > 0) {
+      const savedTime = idleTime;
+      const savedRotation = idleRotation.clone();
+      const savedBob = idleBob;
+      const eps = 0.0005;
+      // Amplitude is constant during settled idle; include its instantaneous
+      // derivative when the user closes while the idle is still fading.
+      const amountRate = idleVelocity;
+      const savedAmount = idleAmount;
+      idleTime = savedTime - eps;
+      idleAmount = savedAmount - amountRate * eps;
+      renderIdle();
+      const beforeQ = idleRotation.clone();
+      const beforeBob = idleBob;
+      const beforeUp = idleUp.clone();
+      idleTime = savedTime + eps;
+      idleAmount = savedAmount + amountRate * eps;
+      renderIdle();
+      const afterQ = idleRotation.clone();
+      const afterOffset = idleUp.clone().multiplyScalar(idleBob);
+      afterOffset.addScaledVector(beforeUp, -beforeBob);
+      returnLinearVelocity.copy(afterOffset).multiplyScalar(pivot.scale.x / (2 * eps));
+
+      const delta = afterQ.multiply(beforeQ.invert()).normalize();
+      if (delta.w < 0) delta.set(-delta.x, -delta.y, -delta.z, -delta.w);
+      const sinHalf = Math.hypot(delta.x, delta.y, delta.z);
+      if (sinHalf > 1e-12) {
+        const angle = 2 * Math.atan2(sinHalf, delta.w);
+        returnAngularVelocity.set(delta.x, delta.y, delta.z).multiplyScalar(angle / sinHalf / (2 * eps));
+      }
+      idleTime = savedTime;
+      idleAmount = savedAmount;
+      idleRotation.copy(savedRotation);
+      idleBob = savedBob;
+      idleUp.copy(beforeUp);
+    }
+    if (!dragging && inertiaSpeed > 0.01) {
+      returnAngularVelocity.addScaledVector(inertiaAxis, inertiaSpeed);
+    }
+  }
+
+  // Adds the initial velocity of the return while ending at rest in the slot.
+  function initialVelocityWeight(t: number) {
+    return t * (1 - t) ** 3 * (1 + 3 * t);
+  }
 
   function open(p: Placement) {
     selected = p;
@@ -310,6 +457,7 @@ export function createInspectMode(host: InspectHost) {
     inertiaSpeed = 0;
     resetIdle();
     flight = createFlight(identityQ, false);
+    prepareEntryIdle(flight);
     const st = host.keyStyle(p.key);
     styleArr.set(st);
     styleAttr.needsUpdate = true;
@@ -324,6 +472,7 @@ export function createInspectMode(host: InspectHost) {
 
   function close() {
     if (mode !== "inspect") return;
+    captureReturnVelocity();
     mode = "exiting";
     animT = 0;
     inertiaSpeed = 0;
@@ -379,18 +528,29 @@ export function createInspectMode(host: InspectHost) {
     if (t >= 1) return out.identity();
     if (t <= 0) return out.copy(f.start);
 
-    // Tilt gently to one diagonal and return to level, with zero angular
-    // velocity at both ends.
-    const bump = Math.sin(Math.PI * t) ** 2;
+    // Tilt gently to one diagonal, then settle back like a critically damped
+    // spring, with zero angular velocity at both ends.
+    const bump = flightTilt(t);
     liftTilt.setFromAxisAngle(f.axis, f.tilt * bump);
     liftYaw.setFromAxisAngle(YAW_AXIS, f.yaw * bump * Math.cos(Math.PI * t));
-    return out.copy(f.start).slerp(identityQ, smooth(t))
+    out.copy(f.start).slerp(identityQ, easeFlight(t))
       .premultiply(liftTilt).premultiply(liftYaw).normalize();
+    if (mode === "exiting") {
+      const speed = returnAngularVelocity.length();
+      if (speed > 1e-10) {
+        returnCorrection.setFromAxisAngle(
+          idleAxis.copy(returnAngularVelocity).divideScalar(speed),
+          speed * f.duration * initialVelocityWeight(t)
+        );
+        out.premultiply(returnCorrection).normalize();
+      }
+    }
+    return out;
   }
 
   // Keep the rotating key inside the viewport without jumping at the start,
   // where a tapped key may already be partly cut off by the screen edge.
-  function containFlight(weight: number) {
+  function containFlight(weight: number, release: number = 0) {
     if (weight <= 0) return;
     const v = host.view();
     const halfH = v.h * 0.5;
@@ -416,11 +576,30 @@ export function createInspectMode(host: InspectHost) {
     }
     const cx = (pivot.position.x - v.x) * camRight.x + (pivot.position.z - v.z) * camRight.z;
     const cy = (pivot.position.x - v.x) * camUp.x + (pivot.position.z - v.z) * camUp.z;
+    let left = -halfW + margin, right = halfW - margin;
+    let bottom = -halfH + margin, top = halfH - margin;
+    if (release > 0) {
+      // Gradually allow the boundary to include the destination slot, which
+      // may itself be partly cut off by the screen edge.
+      const sx = (slot.x - v.x) * camRight.x + (slot.z - v.z) * camRight.z;
+      const sy = (slot.x - v.x) * camUp.x + (slot.z - v.z) * camUp.z;
+      let slotLeft = Infinity, slotRight = -Infinity;
+      let slotBottom = Infinity, slotTop = -Infinity;
+      for (const c of corners) {
+        const x = sx + c.dot(camRight), y = sy + c.dot(camUp);
+        slotLeft = Math.min(slotLeft, x); slotRight = Math.max(slotRight, x);
+        slotBottom = Math.min(slotBottom, y); slotTop = Math.max(slotTop, y);
+      }
+      left += (Math.min(left, slotLeft) - left) * release;
+      right += (Math.max(right, slotRight) - right) * release;
+      bottom += (Math.min(bottom, slotBottom) - bottom) * release;
+      top += (Math.max(top, slotTop) - top) * release;
+    }
     let dx = 0, dy = 0;
-    if (cx + minX < -halfW + margin) dx = -halfW + margin - (cx + minX);
-    else if (cx + maxX > halfW - margin) dx = halfW - margin - (cx + maxX);
-    if (cy + minY < -halfH + margin) dy = -halfH + margin - (cy + minY);
-    else if (cy + maxY > halfH - margin) dy = halfH - margin - (cy + maxY);
+    if (cx + minX < left) dx = left - (cx + minX);
+    else if (cx + maxX > right) dx = right - (cx + maxX);
+    if (cy + minY < bottom) dy = bottom - (cy + minY);
+    else if (cy + maxY > top) dy = top - (cy + maxY);
     pivot.position.addScaledVector(camRight, dx * weight).addScaledVector(camUp, dy * weight);
     // Orthographic camera looks down from +Y; remain well below its near plane.
     pivot.position.y = Math.min(pivot.position.y, camera.position.y - camera.near - 3);
@@ -430,20 +609,39 @@ export function createInspectMode(host: InspectHost) {
   function pose(u: number) {
     if (flight && mode === "entering") {
       const t = clamp(u, 0, 1);
-      const e = easeOut(t);
+      const e = easeFlight(t);
       pivot.position.lerpVectors(slot, centre, e);
       pivot.scale.setScalar(1 + (targetScale * userScale - 1) * e);
       sampleFlight(flight, t, pivot.quaternion);
       containFlight(smooth(t / 0.22) * (1 - smooth((t - 0.85) / 0.15)));
+      entryBasePosition.copy(pivot.position);
+      entryBaseScale.copy(pivot.scale);
+      if (idleAmount > 0) {
+        pivot.position.addScaledVector(idleUp, idleBob * pivot.scale.x);
+        pivot.quaternion.premultiply(idleRotation).normalize();
+      }
       return;
     }
     if (flight && mode === "exiting") {
       const t = clamp(1 - u, 0, 1);
-      const e = easeOut(t);
+      const e = easeFlight(t);
       pivot.position.lerpVectors(returnPosition, slot, e);
+      const initialSpeed = returnLinearVelocity.length();
+      if (initialSpeed > 1e-10) {
+        const opposing = (slot.x - returnPosition.x) * returnLinearVelocity.x
+          + (slot.y - returnPosition.y) * returnLinearVelocity.y
+          + (slot.z - returnPosition.z) * returnLinearVelocity.z;
+        if (opposing < 0) {
+          // Let the floating motion carry on briefly before the return
+          // reverses its direction, avoiding a sudden loss of speed.
+          const delayed = t ** 4 * (35 + t * (-84 + t * (70 + t * -20)));
+          pivot.position.addScaledVector(returnLinearVelocity, (delayed - e) * opposing / (initialSpeed * initialSpeed));
+        }
+      }
+      pivot.position.addScaledVector(returnLinearVelocity, flight.duration * initialVelocityWeight(t));
       pivot.scale.setScalar(returnScale + (1 - returnScale) * e);
       sampleFlight(flight, t, pivot.quaternion);
-      containFlight(smooth(t / 0.15) * (1 - smooth((t - 0.78) / 0.22)));
+      containFlight(smooth(t / 0.15), e);
       return;
     }
     if (mode === "inspect") {
@@ -465,19 +663,30 @@ export function createInspectMode(host: InspectHost) {
     if (mode === "wall") return;
     if (mode === "entering") {
       animT += dt;
-      const u = clamp(animT / (flight?.duration ?? ENTER_S), 0, 1);
+      const duration = flight?.duration ?? ENTER_S;
+      const u = animT >= duration - 1e-8 ? 1 : clamp(animT / duration, 0, 1);
       fade = smooth(u);
+      entryIdle(Math.min(animT, duration));
       pose(u);
       if (u >= 1) {
-        // Transfer the actual final animated transform to the orbit controls.
-        qUser.copy(pivot.quaternion);
-        restPosition.copy(pivot.position);
-        restScale.copy(pivot.scale);
+        // Keep the idle layer running; only the base pose passes to orbit controls.
+        qUser.identity();
+        restPosition.copy(entryBasePosition);
+        restScale.copy(entryBaseScale);
         restUserScale = userScale;
         inertiaSpeed = 0;
         lastRotSpeed = 0;
-        resetIdle();
+        idleTarget = 1;
+        idleFadeTime = idleFadeDuration;
+        idleAmount = 1;
+        idleVelocity = 0;
+        idleAcceleration = 0;
         mode = "inspect";
+        const remainder = animT - duration;
+        if (remainder > 1e-8) {
+          updateIdle(remainder);
+          pose(1);
+        }
         fade = 1;
         closeBtn.style.opacity = "1";
         closeBtn.style.pointerEvents = "auto";
@@ -485,7 +694,7 @@ export function createInspectMode(host: InspectHost) {
     } else if (mode === "exiting") {
       animT += dt;
       const exitDuration = flight?.duration ?? EXIT_S;
-      const u = clamp(animT / exitDuration, 0, 1);
+      const u = animT >= exitDuration - 1e-8 ? 1 : clamp(animT / exitDuration, 0, 1);
       // Fade and lighting return together with the key.
       fade = 1 - smooth(u);
       pose(1 - u);
